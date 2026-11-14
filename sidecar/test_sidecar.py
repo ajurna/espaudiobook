@@ -163,6 +163,12 @@ def test_http():
     assert sent[-1][1] == "Bearer tok1", "header token is forwarded as given"
     c.get("/books/7/state?token=tok2")
     assert sent[-1][1] == "Bearer tok2", "the stream request passes the token as ?token="
+    c.get("/books/7/state", headers={"x-api-key": "bok_test"})
+    assert sent[-1][1] == "Bearer bok_test", "an API key is accepted as X-Api-Key too"
+    sidecar.API_KEY = "bok_env"
+    c.get("/books/7/state")
+    assert sent[-1][1] == "Bearer bok_env", "the .env key is the fallback when a request carries nothing"
+    sidecar.API_KEY = ""
     c.post("/auth/login", json={})
     assert sent[-1] == ("auth/login", ""), "login is how the device gets its token, so nothing is carried"
     assert c.get("/state", headers={"authorization": "Bearer tok1"}).status_code == 400, "the sidecar stores no state of its own"

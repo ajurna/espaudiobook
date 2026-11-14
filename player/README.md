@@ -14,12 +14,13 @@ BookOrbit books through the sidecar, play a chapter, cache chapters on the card.
 
 ## Flow
 
-1. First request logs in (`POST /auth/login`, token kept in RAM only).
+1. The credential is `BOOKORBIT_API_KEY` in `config.h` — a BookOrbit 3.8 API key (`bok_…`). No login, no
+   refresh, nothing in NVS: every request carries it as `Authorization: Bearer`.
 2. Roller shows `GET /library`. Tap a book → `GET /books/{id}` + `GET /books/{id}/state` → the
    chapter holding `positionMs` is selected.
 3. Play: the file on the card if it is cached, otherwise the stream
    (`GET /track?book=&chapter=&from_ms=&token=` — the audio library cannot send a header, so the
-   token rides in the URL).
+   key rides in the URL and the sidecar turns it back into a Bearer header for BookOrbit).
 4. The cache task downloads the **next** chapter while you listen. Cache lives in `/cache/<bookId>/`
    with `cache/index.txt` (`<path> <bytes>`, insert order); over `CACHE_MAX_KB` the oldest entry is
    dropped, matching the sidecar's rule.
@@ -28,7 +29,7 @@ BookOrbit books through the sidecar, play a chapter, cache chapters on the card.
 
 ## Config (`src/config.h`)
 
-`SIDECAR_HOST`, `SIDECAR_PORT`, `BOOKORBIT_USER`, `BOOKORBIT_PASS`, `CACHE_ROOT`, `CACHE_INDEX`,
+`SIDECAR_HOST`, `SIDECAR_PORT`, `BOOKORBIT_API_KEY`, `CACHE_ROOT`, `CACHE_INDEX`,
 `CACHE_MAX_KB`, `SAVE_EVERY_SECONDS`, `BYTES_PER_MS`. Wi-Fi and the original display/volume defines
 are unchanged.
 

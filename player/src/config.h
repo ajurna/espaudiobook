@@ -22,8 +22,7 @@
 // Sidecar (BookOrbit). The player only ever talks to the sidecar, not to BookOrbit.
 #define SIDECAR_HOST "192.168.1.10"
 #define SIDECAR_PORT 8090
-#define BOOKORBIT_USER "your_username"
-#define BOOKORBIT_PASS "your_password"
+#define BOOKORBIT_API_KEY "bok_your_key"   // BookOrbit 3.8: Settings > You > API keys, read and write, not narrowed - a key with no permissions cannot fetch chapter files or write state
 
 // Cached chapters: /cache/<bookId>/<chapter>.mp3 plus an insert-order manifest
 // at /cache/index.txt, which is what gets pruned oldest-first.

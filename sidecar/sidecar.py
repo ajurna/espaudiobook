@@ -14,15 +14,19 @@ lives in this file. The firmware only ever talks to the endpoints below.
   GET  /track/{bookId}/{assetId}  -> audio/mpeg, optional ?from_ms=N (frame-aligned)
   GET  /track?book={id}&chapter=N -> the same stream addressed by chapter number, which is what the
                                       player caches on the card
-  POST /auth/login, /auth/refresh -> passed straight through to BookOrbit
+  GET  /auth/me                   -> what the credential you sent actually is and can do
+  POST /auth/login, /auth/refresh -> passed straight through to BookOrbit (only needed without an API key)
   GET  /healthz
 
 Run: BOOKORBIT_URL=http://127.0.0.1:3000 python3 sidecar.py
 
-The sidecar holds no credential. The device owns its session and sends it on every request, so the
-sidecar can only act while the device is asking, and only as that session. The token rides in the
-Authorization header, or as ?token= for the audio stream - the ESP32 audio library builds its own
-request line and cannot add a header. Only /healthz works without a token.
+The sidecar stores no credential of its own. The device owns its credential (a BookOrbit API key, `bok_…`
+since 3.8) and sends it on every request, so the sidecar can only act as that credential. It rides in the
+Authorization header, or as ?token= for the audio stream - the ESP32 audio library builds its own request
+line and cannot add a header, and BookOrbit ignores a key in its own query string, so the sidecar puts it
+back into a header before forwarding. `BOOKORBIT_API` in .env is the fallback for requests that carry
+nothing, which is what lets curl and a browser work while testing; leave it unset in production so the
+sidecar can only act while the device is asking. Only /healthz works without a credential.
 
 TLS is not handled here - nginx (or your reverse proxy) terminates it in front of the sidecar, which
 serves plain http on the compose network. Put the proxy in front anyway: the token rides in the URL
@@ -55,6 +59,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 BASE = os.environ.get("BOOKORBIT_URL", "http://127.0.0.1:3000").rstrip("/")
 CACHE_DIR = os.environ.get("CACHE_DIR", "cache")
 PORT = int(os.environ.get("PORT", "8090"))
+API_KEY = os.environ.get("BOOKORBIT_API", "")     # test fallback only, see the docstring
 
 
 def version():
@@ -418,7 +423,9 @@ def raw_token(request: Request) -> str:
     and cannot add a header, so the stream request passes the token as ?token=."""
     if h := request.headers.get("authorization"):
         return h
-    tok = request.query_params.get("token")
+    if h := request.headers.get("x-api-key"):
+        return f"Bearer {h}"      # BookOrbit takes a key in either header; api() sends one
+    tok = request.query_params.get("token") or API_KEY
     return f"Bearer {tok}" if tok else ""
 
 

@@ -21,10 +21,17 @@ python3 sidecar/sidecar.py
 python3 sidecar/test_sidecar.py      # transcode + cache-hit + frame-aligned seek
 ```
 
-Against the deployed sidecar, `testclient/test_client.py` behaves like the ESP32 (Bearer header, `?token=`
-for the stream, the 3-chapter prefetch burst, cold vs warm first byte). Put your connection details in
-`testclient/.env` (SIDECAR_URL, BOOKORBIT_USER/BOOKORBIT_PASSWORD, or TEST_TOKEN) — it writes playback
-state to whatever server you point it at, so pick a book you do not mind touching.
+There is no test client in this repo any more (removed in 7429066). Against the deployed sidecar the same
+checks are two curls, with the key in `BOOKORBIT_API` from `.env`:
+
+```sh
+curl -H "Authorization: Bearer $BOOKORBIT_API" $SIDECAR_URL/books?size=2
+curl -X PUT -H "Authorization: Bearer $BOOKORBIT_API" -H "Content-Type: application/json" \
+  -d '{"book":"1429","assetId":"aud_…","positionMs":30000}' $SIDECAR_URL/state
+```
+
+The second one writes playback state to whatever server you point it at, so pick a book you do not mind
+touching. `GET /auth/me` reports `authenticationMethod: "api_key"` and the permissions the key has.
 
 ### Screen layout and controls
 
@@ -83,25 +90,23 @@ gives the device no free-space or file-time information.
 
 ### Authentication
 
-The ESP32 owns the session and the sidecar only forwards it — `sidecar.py` stores nothing, so it can act
-only as the session the device presents. The device logs in (`POST api/v1/auth/login`,
-`clientKind: "native"`, which is what puts the refresh token in the JSON body instead of a cookie), keeps
-the refresh token in NVS (namespace `auth`), refreshes it when the access token expires, and logs in again
-on a 401 — a password change bumps `token_version` and revokes the session.
+The ESP32 owns the credential and the sidecar only forwards it — `sidecar.py` stores nothing, so it can act
+only as the credential it is given. Since BookOrbit 3.8 that credential is an API key (`bok_…`, Settings →
+You → API keys): no login, no refresh token, nothing in NVS. Give the device its own key, set Access to
+**Read and write**, and do not narrow its permissions — a key with no permissions cannot read chapter files
+or write playback state, and a read-only key answers 403 (`API_KEY_READ_ONLY`). Keys expire (30/90/365 days
+or never) and `GET /api/v1/auth/me` says what a key actually can do.
 
-A BookOrbit access JWT lives 15 minutes (`JWT_EXPIRES_IN`), the refresh token 7 days
-(`JWT_REFRESH_EXPIRES_IN`). The device sends it as `Authorization: Bearer` for JSON calls, and as `?token=`
-for the audio stream, because ESP32-audioI2S builds its own request line and can only send Basic auth.
+The device sends the key as `Authorization: Bearer` for JSON calls, and as `?token=` for the audio stream,
+because ESP32-audioI2S builds its own request line and can only send Basic auth — BookOrbit ignores a key in
+its own query string, so the sidecar puts it back into a header before forwarding. That is why TLS still
+matters: nginx (or your proxy) terminates it in front of the sidecar, which stays plain http. `?token=` means
+the key appears in nginx's access log unless you turn logging off for `/track`. For that location use
+`proxy_buffering off;` and a long `proxy_read_timeout` (a chapter streams for minutes).
 
-nginx (or your proxy) terminates TLS in front of the sidecar, which stays plain http — do this even on the
-LAN, since the token rides in the URL for the stream. `?token=` means the token appears in nginx's access
-log unless you turn logging off for `/track`. For that location use `proxy_buffering off;` and a long
-`proxy_read_timeout` (a chapter streams for minutes). The device pins the cert it is given (`CA_CERT`);
-note ESP32-audioI2S calls `clientsecure.setInsecure()` internally, so only the HTTPClient calls verify it.
-
-Two things to know: the refresh token sits in NVS as plain text (anyone holding the device can use it —
-revoke it in Settings → Sessions), and the sidecar cannot tell the device apart from any client that has
-the token.
+Two things to know: `BOOKORBIT_API_KEY` is compiled into the firmware as plain text (anyone holding the device
+can use the key — revoke it in Settings → You → API keys, which is why per-device keys are worth it), and the
+sidecar cannot tell the device apart from any client holding the key.
 
 What the device sees (flat, stable — BookOrbit's own API is not a public integration surface,
 issue #650 was declined, so all BookOrbit coupling stays in `sidecar.py`):

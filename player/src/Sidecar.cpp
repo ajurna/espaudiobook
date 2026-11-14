@@ -5,44 +5,18 @@
 #include <ArduinoJson.h>
 #include <SD_Card.h>
 
-static String token;
+static String token = BOOKORBIT_API_KEY;   // bookorbit 3.8: the key is the whole credential, no login, no refresh
 
 static String url(const char* path) {
     return String("http://") + String(SIDECAR_HOST) + ":" + String(SIDECAR_PORT) + path;
 }
 
 static void begin(HTTPClient& http, const char* path) {
-    // shortcut: login once at the first request; a token that expires is not refreshed, upgrade to
-    // /auth/refresh if BookOrbit sessions ever outlive a battery charge.
-    if (!token.length()) Sidecar_Login();
     http.begin(url(path));
     http.setTimeout(5000);
     if (token.length()) http.addHeader("Authorization", "Bearer " + token);
 }
 
-// The device password only lives here; the token is what the rest of the code uses.
-bool Sidecar_Login() {
-    if (!WiFi_IsConnected()) return false;
-    HTTPClient http;
-    http.begin(url("/auth/login"));
-    http.setTimeout(8000);
-    http.addHeader("Content-Type", "application/json");
-    int code = http.POST(String("{\"username\":\"") + String(BOOKORBIT_USER) + "\",\"password\":\"" + String(BOOKORBIT_PASS) + "\"}");
-    if (code != 200) {
-        Serial.printf("sidecar login failed: %d\n", code);
-        http.end();
-        return false;
-    }
-    JsonDocument doc;
-    if (deserializeJson(doc, http.getString())) {
-        http.end();
-        return false;
-    }
-    token = doc["accessToken"].as<String>();   // BookOrbit's own login response
-    http.end();
-    Serial.printf("sidecar token: %d chars\n", token.length());
-    return token.length() > 0;
-}
 
 String Sidecar_Get(const char* path) {
     if (!WiFi_IsConnected() || !token.length()) return "";
@@ -97,7 +71,8 @@ long Sidecar_Download(const char* path, const char* saveTo) {
     return written;
 }
 
-// Token in the query string, not a header, so the audio library can use this URL as-is.
+// ?token= because the audio library cannot add a header; the sidecar puts the key back into a header
+// before it reaches BookOrbit, which ignores a key in its own query string.
 void Sidecar_StreamUrl(char* out, int n, const char* bookId, int chapter, int fromMs) {
     snprintf(out, n, "http://%s:%d/track?book=%s&chapter=%d&from_ms=%d&token=%s",
              SIDECAR_HOST, SIDECAR_PORT, bookId, chapter, fromMs, token.c_str());
