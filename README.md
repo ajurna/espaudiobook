@@ -22,9 +22,16 @@ python3 sidecar/test_sidecar.py      # transcode + cache-hit + frame-aligned see
 ```
 
 There is no test client in this repo any more (removed in 7429066). Against the deployed sidecar the same
-checks are two curls, with the key in `BOOKORBIT_API` from `.env`:
+checks are two curls, with the key in your shell — the sidecar has no key of its own, so it only ever acts
+as the credential you send:
 
 ```sh
+BOOKORBIT_API=bok_…            # export it, do not put it in .env
+export SIDECAR_URL=https://boside.irishpirates.org
+
+# The sidecar exposes no /auth/me; ask BookOrbit what the key can do (a key with no permissions cannot
+# read chapter files or write playback state, and a read-only key answers 403 API_KEY_READ_ONLY):
+curl -H "Authorization: Bearer $BOOKORBIT_API" https://books.irishpirates.org/api/v1/auth/me
 curl -H "Authorization: Bearer $BOOKORBIT_API" $SIDECAR_URL/books?size=2
 curl -X PUT -H "Authorization: Bearer $BOOKORBIT_API" -H "Content-Type: application/json" \
   -d '{"book":"1429","assetId":"aud_…","positionMs":30000}' $SIDECAR_URL/state
@@ -106,7 +113,8 @@ the key appears in nginx's access log unless you turn logging off for `/track`. 
 
 Two things to know: `BOOKORBIT_API_KEY` is compiled into the firmware as plain text (anyone holding the device
 can use the key — revoke it in Settings → You → API keys, which is why per-device keys are worth it), and the
-sidecar cannot tell the device apart from any client holding the key.
+sidecar cannot tell the device apart from any client holding the key; it holds no key itself, so a request
+with no credential gets 401 and nothing is forwarded.
 
 What the device sees (flat, stable — BookOrbit's own API is not a public integration surface,
 issue #650 was declined, so all BookOrbit coupling stays in `sidecar.py`):

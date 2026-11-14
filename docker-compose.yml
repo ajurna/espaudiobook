@@ -16,7 +16,6 @@ services:
     user: "${PUID:-1000}:${PGID:-1000}"
     environment:
       BOOKORBIT_URL: ${BOOKORBIT_URL:-http://app:3000}
-      BOOKORBIT_API: ${BOOKORBIT_API:-}
       CACHE_DIR: /cache
       PORT: 8090
       TZ: ${TZ:-UTC}

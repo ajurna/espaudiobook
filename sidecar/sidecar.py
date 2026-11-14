@@ -14,19 +14,15 @@ lives in this file. The firmware only ever talks to the endpoints below.
   GET  /track/{bookId}/{assetId}  -> audio/mpeg, optional ?from_ms=N (frame-aligned)
   GET  /track?book={id}&chapter=N -> the same stream addressed by chapter number, which is what the
                                       player caches on the card
-  GET  /auth/me                   -> what the credential you sent actually is and can do
-  POST /auth/login, /auth/refresh -> passed straight through to BookOrbit (only needed without an API key)
   GET  /healthz
 
 Run: BOOKORBIT_URL=http://127.0.0.1:3000 python3 sidecar.py
 
-The sidecar stores no credential of its own. The device owns its credential (a BookOrbit API key, `bok_…`
-since 3.8) and sends it on every request, so the sidecar can only act as that credential. It rides in the
-Authorization header, or as ?token= for the audio stream - the ESP32 audio library builds its own request
-line and cannot add a header, and BookOrbit ignores a key in its own query string, so the sidecar puts it
-back into a header before forwarding. `BOOKORBIT_API` in .env is the fallback for requests that carry
-nothing, which is what lets curl and a browser work while testing; leave it unset in production so the
-sidecar can only act while the device is asking. Only /healthz works without a credential.
+The sidecar holds no credential and stores nothing. Every route needs the caller to bring its own key, so
+an unauthenticated request gets 401 before anything is forwarded - only /healthz answers without one. The
+key rides in the Authorization header, or as ?token= for the audio stream: the ESP32 audio library builds
+its own request line and cannot add a header, and BookOrbit ignores a key in its own query string, so the
+sidecar puts it back into a header before forwarding.
 
 TLS is not handled here - nginx (or your reverse proxy) terminates it in front of the sidecar, which
 serves plain http on the compose network. Put the proxy in front anyway: the token rides in the URL
@@ -59,7 +55,6 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 BASE = os.environ.get("BOOKORBIT_URL", "http://127.0.0.1:3000").rstrip("/")
 CACHE_DIR = os.environ.get("CACHE_DIR", "cache")
 PORT = int(os.environ.get("PORT", "8090"))
-API_KEY = os.environ.get("BOOKORBIT_API", "")     # test fallback only, see the docstring
 
 
 def version():
@@ -419,13 +414,13 @@ async def read_body(request):
 
 
 def raw_token(request: Request) -> str:
-    """The device owns the session, we only carry it. The audio library builds its own request line
-    and cannot add a header, so the stream request passes the token as ?token=."""
+    """The caller brings the credential, we only carry it - the sidecar has none of its own. The audio
+    library builds its own request line and cannot add a header, so the stream request passes it as ?token=."""
     if h := request.headers.get("authorization"):
         return h
     if h := request.headers.get("x-api-key"):
         return f"Bearer {h}"      # BookOrbit takes a key in either header; api() sends one
-    tok = request.query_params.get("token") or API_KEY
+    tok = request.query_params.get("token")
     return f"Bearer {tok}" if tok else ""
 
 
@@ -499,14 +494,6 @@ async def put_book_state(book_id: str, request: Request, b: str = Depends(bearer
     body = await read_body(request)
     return save_state(book_id, body["assetId"], int(body["positionMs"]), b)
 
-
-# the device logs in and refreshes on its own; we only forward the credential it sends
-@app.post("/auth/{action}")
-async def auth(action: str, request: Request, b: str = Depends(raw_token)):
-    # login is how the device gets its token, so there is none to carry
-    if action not in ("login", "refresh"):
-        return fail("not found", 404)
-    return api("auth/" + action, "POST", await read_body(request), bearer=b)
 
 
 @app.get("/track/{book_id}/{asset_id}")

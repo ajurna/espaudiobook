@@ -165,19 +165,13 @@ def test_http():
     assert sent[-1][1] == "Bearer tok2", "the stream request passes the token as ?token="
     c.get("/books/7/state", headers={"x-api-key": "bok_test"})
     assert sent[-1][1] == "Bearer bok_test", "an API key is accepted as X-Api-Key too"
-    sidecar.API_KEY = "bok_env"
-    c.get("/books/7/state")
-    assert sent[-1][1] == "Bearer bok_env", "the .env key is the fallback when a request carries nothing"
-    sidecar.API_KEY = ""
-    c.post("/auth/login", json={})
-    assert sent[-1] == ("auth/login", ""), "login is how the device gets its token, so nothing is carried"
+    assert c.get("/books/7/state").status_code == 401, "the sidecar has no credential of its own to act with"
     assert c.get("/state", headers={"authorization": "Bearer tok1"}).status_code == 400, "the sidecar stores no state of its own"
     c.get("/state?book=7", headers={"authorization": "Bearer tok1"})
     assert sent[-1] == ("audiobooks/7/playback-state", "Bearer tok1"), "GET /state is a pass-through"
     c.put("/state", json={"book": "7", "assetId": "a", "positionMs": 1}, headers={"authorization": "Bearer tok1"})
     assert sent[-1][0] == "audiobooks/7/playback-state", "PUT /state forwards to BookOrbit"
     assert c.get("/books", headers={"authorization": "Bearer tok1"}).json() == [], "no book row without a cached file"
-    assert c.post("/auth/nope").status_code == 404
 
     # GET /track?book=&chapter= takes a chapter number, so the player never needs asset ids
     calls = []
