@@ -13,16 +13,13 @@
 #include <ArduinoJson.h>
 
 // Player state
-static PlayerMode currentMode = MODE_BOOKS;
 static bool isPlaying = false;
 static uint8_t currentVolume = DEFAULT_VOLUME;
 static TaskHandle_t audioTaskHandle = NULL;
 static TaskHandle_t cacheTaskHandle = NULL;
 static uint32_t lastStateSave = 0;
 
-static Book books[MAX_BOOKS];
-static int bookCount = 0;
-static int selectedBook = -1;
+static Book current = {};          // the book the player holds; id[0] == 0 until the menu opens one
 static int selectedChapter = 0;
 static uint32_t resumeSec = 0;   // where the book was left off, inside its chapter
 static uint32_t seekSec = 0;     // where the chapter being played started
@@ -30,7 +27,7 @@ static uint32_t seekSec = 0;     // where the chapter being played started
 static uint32_t chapterStart[MAX_CHAPTERS];   // ms from the start of the book
 static uint32_t chapterDur[MAX_CHAPTERS];
 static char chapterLabel[MAX_CHAPTERS][32];
-static char chapterAsset[MAX_CHAPTERS][40];
+static char chapterAsset[MAX_CHAPTERS][41];   // asset ids are exactly 40 chars, +NUL
 static int chapterCount = 0;
 
 // Card cache: /cache/<bookId>/<chapter>.mp3, and cache/index.txt in insert order for the size cap.
@@ -38,11 +35,23 @@ static char cachedPath[MAX_CACHED][64];
 static long cachedBytes[MAX_CACHED];
 static int cachedCount = 0;
 static long cacheTotal = 0;
-static int wantBook = -1;
+static char wantBook[16] = "";
 static int wantChapter = -1;
+static int playRequest = -1;   // the UI task is fed by the watchdog, so it only queues the play: a cold
+                               // chapter blocks 20-30 s, which would trip the watchdog and reboot
+static bool playFailed = false;
+static long saveRequestMs = -1;   // a pause asks the audio task to PUT the position: HTTP off the UI task
+static SemaphoreHandle_t cacheLock = NULL;   // one card download at a time: the play path and the prefetch
+                                             // can ask for the same chapter, and a half-written file looks cached
+static SemaphoreHandle_t bookLock = NULL;    // the chapter tables: playChapter reads them while OpenBook rewrites
 
-static void cardPath(char* out, int bookIndex, int chapter) {
-    snprintf(out, 64, "%s/%s/%d.mp3", CACHE_ROOT, books[bookIndex].id, chapter);
+// The audio library reports what it is doing only through this hook.
+void audio_info(const char* info) {
+    Serial.printf("audio: %s\n", info);
+}
+
+static void cardPath(char* out, const char* bookId, int chapter) {
+    snprintf(out, 64, "%s/%s/%d.mp3", CACHE_ROOT, bookId, chapter);
 }
 
 static void loadCacheIndex() {
@@ -52,7 +61,7 @@ static void loadCacheIndex() {
         String line = f.readStringUntil('\n');
         int sp = line.indexOf(' ');
         if (sp <= 0) continue;
-        snprintf(cachedPath[cachedCount], 64, "%s", line.c_str());
+        snprintf(cachedPath[cachedCount], 64, "%.*s", sp, line.c_str());   // the path only, not "<path> <bytes>"
         cachedBytes[cachedCount] = atol(line.c_str() + sp + 1);
         cacheTotal += cachedBytes[cachedCount];
         cachedCount++;
@@ -67,34 +76,88 @@ static void writeCacheIndex() {
     f.close();
 }
 
-// Oldest first: the card is a rolling window, not a library.
-static void cacheEvict() {
-    while (cachedCount > 0 && cacheTotal > CACHE_MAX_KB * 1024L) {
-        SD_MMC.remove(cachedPath[0]);
-        cacheTotal -= cachedBytes[0];
-        for (int i = 0; i + 1 < cachedCount; i++) {
-            strcpy(cachedPath[i], cachedPath[i + 1]);
-            cachedBytes[i] = cachedBytes[i + 1];
-        }
-        cachedCount--;
+static void cacheDropAt(int at) {
+    SD_MMC.remove(cachedPath[at]);
+    cacheTotal -= cachedBytes[at];
+    for (int i = at; i + 1 < cachedCount; i++) {
+        strcpy(cachedPath[i], cachedPath[i + 1]);
+        cachedBytes[i] = cachedBytes[i + 1];
     }
+    cachedCount--;
 }
 
-static void cacheChapter(int bookIndex, int chapter) {
-    if (bookIndex < 0 || bookIndex >= bookCount || chapter < 0) return;
+static void cacheDropOldest() {
+    cacheDropAt(0);
+}
 
+// Copies saved before the sidecar stopped writing tags start with ID3v2 (a whole M4B chapter table), and the
+// audio library's tag parser stalls on it until its 2.5 s header timeout.
+static bool hasId3(const char* path) {
+    File f = SD_MMC.open(path);
+    if (!f) return false;
+    uint8_t h[3] = {0};
+    f.read(h, 3);
+    f.close();
+    return h[0] == 'I' && h[1] == 'D' && h[2] == '3';
+}
+
+static void cacheForget(const char* path) {
+    for (int i = 0; i < cachedCount; i++) {
+        if (!strcmp(cachedPath[i], path)) {
+            cacheDropAt(i);
+            writeCacheIndex();
+            return;
+        }
+    }
+    SD_MMC.remove(path);   // on the card but not in the index
+}
+
+// Oldest first: the card is a rolling window, not a library.
+static void cacheEvict() {
+    while (cachedCount > 0 && cacheTotal > CACHE_MAX_KB * 1024L) cacheDropOldest();
+}
+
+static void cacheChapterLocked(const char* bookId, int chapter);
+
+static void cacheChapter(const char* bookId, int chapter) {
+    if (!bookId[0] || chapter < 0) return;
+    xSemaphoreTake(cacheLock, portMAX_DELAY);
+    cacheChapterLocked(bookId, chapter);
+    xSemaphoreGive(cacheLock);
+}
+
+static void cacheChapterLocked(const char* bookId, int chapter) {
     char path[64];
-    cardPath(path, bookIndex, chapter);
-    if (SD_MMC.exists(path)) return;
+    cardPath(path, bookId, chapter);
+    if (SD_MMC.exists(path)) {
+        if (!hasId3(path)) return;
+        Serial.printf("card: %s has an ID3 tag, fetching it again\n", path);
+        cacheForget(path);
+    }
 
+    // FAT mkdir does not create parents: without CACHE_ROOT the book folder and every chapter write fail
+    if (!SD_MMC.exists(CACHE_ROOT)) SD_MMC.mkdir(CACHE_ROOT);
     char dir[64];
-    snprintf(dir, sizeof(dir), "%s/%s", CACHE_ROOT, books[bookIndex].id);
-    if (!SD_MMC.exists(dir)) SD_MMC.mkdir(dir);
+    snprintf(dir, sizeof(dir), "%s/%s", CACHE_ROOT, bookId);
+    if (!SD_MMC.exists(dir) && !SD_MMC.mkdir(dir)) Serial.printf("card: mkdir %s failed\n", dir);
+
+    // The "On this card" menu lists books from the index; this is where their names come from.
+    char info[72];
+    snprintf(info, sizeof(info), "%s/book.txt", dir);
+    if (!strcmp(bookId, current.id) && !SD_MMC.exists(info)) {
+        File f = SD_MMC.open(info, FILE_WRITE);
+        if (f) {
+            f.printf("%s\n%s\n", current.title, current.author);
+            f.close();
+        }
+    }
 
     char api[128];
-    snprintf(api, sizeof(api), "/track?book=%s&chapter=%d", books[bookIndex].id, chapter);
+    snprintf(api, sizeof(api), "/track?book=%s&chapter=%d", bookId, chapter);
     long bytes = Sidecar_Download(api, path);
-    if (bytes <= 0 || cachedCount >= MAX_CACHED) return;
+    if (bytes <= 0) return;
+    // A full index must still record the file, or it sits on the card untracked and is never evicted.
+    while (cachedCount >= MAX_CACHED) cacheDropOldest();
 
     snprintf(cachedPath[cachedCount], 64, "%s", path);
     cachedBytes[cachedCount] = bytes;
@@ -119,87 +182,83 @@ static long framePos(const char* path, long approx) {
     return approx;
 }
 
-static void SavePosition() {
-    if (selectedBook < 0 || selectedChapter >= chapterCount) return;
+static long positionMs() {
+    if (!current.id[0] || selectedChapter >= chapterCount) return -1;
+    return (long)chapterStart[selectedChapter] + 1000L * AudioPlayer_GetElapsedTime();
+}
+
+static void putPosition(long ms) {
+    if (ms < 0 || !current.id[0] || selectedChapter >= chapterCount) return;
     char body[128];
-    snprintf(body, sizeof(body), "{\"book\":\"%s\",\"assetId\":\"%s\",\"positionMs\":%lu}",
-             books[selectedBook].id, chapterAsset[selectedChapter],
-             (unsigned long)(chapterStart[selectedChapter] + 1000 * AudioPlayer_GetElapsedTime()));
+    snprintf(body, sizeof(body), "{\"book\":\"%s\",\"assetId\":\"%s\",\"positionMs\":%ld}",
+             current.id, chapterAsset[selectedChapter], ms);
     Sidecar_Put("/state", body);
 }
 
-static bool playChapter(int bookIndex, int chapter, uint32_t offsetSec) {
-    if (bookIndex < 0 || bookIndex >= bookCount || chapter < 0 || chapter >= chapterCount) return false;
+static void SavePosition() {
+    putPosition(positionMs());
+}
+
+static bool playChapter(int chapter, uint32_t offsetSec) {
+    if (!current.id[0] || chapter < 0 || chapter >= chapterCount) return false;
 
     audio.stopSong();
-    selectedBook = bookIndex;
     selectedChapter = chapter;
     seekSec = offsetSec;
 
     char path[64];
-    cardPath(path, bookIndex, chapter);
+    cardPath(path, current.id, chapter);
+    if (SD_IsAvailable()) {
+        cacheChapter(current.id, chapter);   // blocking: a cold chapter is a source download + transcode
+    }
     if (SD_IsAvailable() && SD_MMC.exists(path)) {
         if (!audio.connecttoFS(SD_MMC, path, framePos(path, (long)offsetSec * 1000 * BYTES_PER_MS))) return false;
     } else {
+        // Streaming (no card, or the card copy failed): the audio library only waits 2.5 s for the response
+        // header, so a cold chapter has to be transcoded server-side first. After that the stream is instant.
+        char api[128];
+        snprintf(api, sizeof(api), "/prepare?book=%s&chapter=%d", current.id, chapter);
+        Sidecar_Get(api);
         char stream[256];
-        Sidecar_StreamUrl(stream, sizeof(stream), books[bookIndex].id, chapter, offsetSec * 1000);
-        if (!audio.connecttohost(stream)) return false;
+        Sidecar_StreamUrl(stream, sizeof(stream), current.id, chapter, offsetSec * 1000);
+        Serial.printf("play book %s chapter %d\n", current.id, chapter);
+        if (!audio.connecttohost(stream)) { Serial.println("connecttohost failed"); return false; }
     }
 
     isPlaying = true;
     lastStateSave = millis();
-    if (chapter + 1 < chapterCount) {   // fill the card with what comes next while you listen
-        wantBook = bookIndex;
+    if (chapter + 1 < chapterCount) {   // fill the card with what comes next once nothing is decoding
+        snprintf(wantBook, sizeof(wantBook), "%s", current.id);
         wantChapter = chapter + 1;
     }
     return true;
 }
 
-static int loadLibrary() {
-    String body = Sidecar_Get("/library");
-    if (!body.length()) return 0;
-
-    JsonDocument doc;
-    if (deserializeJson(doc, body)) return 0;
-
-    int count = 0;
-    for (JsonVariant b : doc.as<JsonArray>()) {
-        if (count >= MAX_BOOKS) break;
-        // shortcut: BookOrbit book ids are integers; as<int> also parses the string ids the cached routes return.
-        snprintf(books[count].id, 16, "%d", b["id"].as<int>());
-        snprintf(books[count].title, 40, "%s", b["title"].as<const char*>());
-        snprintf(books[count].author, 34, "%s", b["authors"][0].as<const char*>());
-        count++;
-    }
-    return count;
-}
-
 // Book detail plus the state the sidecar keeps on BookOrbit, so a book reopens where it was left.
-static bool loadBook(int bookIndex) {
-    if (bookIndex < 0 || bookIndex >= bookCount) return false;
-
+static bool loadBook(const Book& book) {
     char path[64];
-    snprintf(path, sizeof(path), "/books/%s", books[bookIndex].id);
+    snprintf(path, sizeof(path), "/books/%s", book.id);
     String body = Sidecar_Get(path);
     if (!body.length()) return false;
 
     JsonDocument doc;
     if (deserializeJson(doc, body)) return false;
+    if (doc["chapters"].as<JsonArray>().size() == 0) return false;
 
+    current = book;
     chapterCount = 0;
     for (JsonVariant c : doc["chapters"].as<JsonArray>()) {
         if (chapterCount >= MAX_CHAPTERS) break;
         chapterStart[chapterCount] = c["startMs"].as<uint32_t>();
         chapterDur[chapterCount] = c["durationMs"].as<uint32_t>();
-        snprintf(chapterAsset[chapterCount], 40, "%s", c["assetId"].as<const char*>());
+        snprintf(chapterAsset[chapterCount], 41, "%s", c["assetId"].as<const char*>());
         snprintf(chapterLabel[chapterCount], 32, "%d %s", chapterCount + 1, c["title"].as<const char*>());
         chapterCount++;
     }
-    if (chapterCount == 0) return false;
 
     selectedChapter = 0;
     resumeSec = 0;
-    snprintf(path, sizeof(path), "/books/%s/state", books[bookIndex].id);
+    snprintf(path, sizeof(path), "/books/%s/state", book.id);
     String state = Sidecar_Get(path);
     if (state.length()) {
         JsonDocument sdoc;
@@ -214,24 +273,32 @@ static bool loadBook(int bookIndex) {
             }
         }
     }
+    Serial.printf("book %s: %d chapters, resume chapter %d at %us\n", current.id, chapterCount,
+                  selectedChapter, (unsigned)resumeSec);
     return true;
 }
 
 // Initialize the audio player
 bool AudioPlayer_Init() {
+#ifdef HARDWARE_V2
+    // Audio_Init() set the codec from the 0-21 volume (10 -> register 119, about -36 dB) and nothing ever moved
+    // it, on top of the slider's own software volume. The codec sits at 0 dB (register 0xBF, 0.5 dB steps) and
+    // the slider alone sets loudness; above 0 dB is digital gain and clips.
+    ES8311_SetVolume(75);   // 75 * 256 / 100 - 1 = 191 = 0xBF
+    // Audio_Init() already set the pins; leaving MCLK out here would unset it, and the ES8311 has no clock without it.
+    if (!audio.setPinout(I2S_BCLK, I2S_LRC, I2S_DOUT, I2S_MCLK)) {
+#else
     if (!audio.setPinout(I2S_BCLK, I2S_LRC, I2S_DOUT)) {
+#endif
         return false;
     }
 
     audio.setVolume(currentVolume);
+    cacheLock = xSemaphoreCreateMutex();
+    bookLock = xSemaphoreCreateMutex();
 
     if (SD_IsAvailable()) {
         loadCacheIndex();
-    }
-
-    bookCount = loadLibrary();
-    if (bookCount > 0) {
-        loadBook(0);
     }
 
     // Dedicated audio task on Core 1
@@ -257,24 +324,58 @@ bool AudioPlayer_Init() {
 // Audio task to process audio data - runs on Core 1
 void AudioPlayer_Task(void *parameter) {
     static bool wasPlaying = false;
+    static uint32_t reachedSec = 0;   // furthest point heard in this chapter
 
     while (true) {
+        if (saveRequestMs >= 0) {
+            long ms = saveRequestMs;
+            saveRequestMs = -1;
+            putPosition(ms);
+        }
+        if (playRequest >= 0) {
+            int ch = playRequest;
+            playRequest = -1;
+            uint32_t offset = resumeSec;
+            resumeSec = 0;   // from now on the device is at the position it is playing from
+            xSemaphoreTake(bookLock, portMAX_DELAY);
+            isPlaying = playChapter(ch, offset);
+            xSemaphoreGive(bookLock);
+            playFailed = !isPlaying;
+            reachedSec = offset;
+        }
         if (audio.isRunning()) {
             audio.loop();
             wasPlaying = true;
+            uint32_t at = AudioPlayer_GetElapsedTime();
+            if (at > reachedSec) reachedSec = at;
             if (millis() - lastStateSave > SAVE_EVERY_SECONDS * 1000) {
                 lastStateSave = millis();
                 SavePosition();
             }
         } else if (wasPlaying && isPlaying) {
-            SavePosition();
             wasPlaying = false;
-            if (selectedChapter + 1 < chapterCount) {
-                // Auto-advance to the next chapter
-                playChapter(selectedBook, selectedChapter + 1, 0);
-            } else {
+            // Only a chapter heard to its end moves on. A stream that dies (header timeout, sidecar error)
+            // also stops the decoder, and advancing then skips through the book and saves each skip upstream.
+            if (reachedSec + 5 < AudioPlayer_GetTotalDuration()) {
+                Serial.printf("chapter %d stopped at %us of %us, not advancing\n", selectedChapter,
+                              (unsigned)reachedSec, (unsigned)AudioPlayer_GetTotalDuration());
                 isPlaying = false;
+                playFailed = true;
+            } else {
+                SavePosition();
+                if (selectedChapter + 1 < chapterCount) {
+                    // Auto-advance to the next chapter
+                    reachedSec = 0;
+                    xSemaphoreTake(bookLock, portMAX_DELAY);
+                    isPlaying = playChapter(selectedChapter + 1, 0);
+                    xSemaphoreGive(bookLock);
+                    playFailed = !isPlaying;
+                } else {
+                    isPlaying = false;
+                }
             }
+        } else if (!isPlaying) {
+            wasPlaying = false;   // paused: a later play must not look like a chapter that ended
         }
 
         vTaskDelay(5); // Fast loop for smooth audio
@@ -284,9 +385,11 @@ void AudioPlayer_Task(void *parameter) {
 // Fills the card with the next chapter, in the background
 void Cache_Task(void *parameter) {
     while (true) {
-        if (bookCount == 0 && WiFi_IsConnected()) loadLibrary();   // wifi is up after boot, so retry the list
-        if (wantChapter >= 0 && SD_IsAvailable()) {
-            int book = wantBook;
+        // Only while nothing is decoding: a download writing the card starves the decoder's reads, and the
+        // audio library gives a local file 2.5 s to produce its header.
+        if (wantChapter >= 0 && SD_IsAvailable() && !audio.isRunning() && playRequest < 0) {
+            char book[16];
+            snprintf(book, sizeof(book), "%s", wantBook);
             int chapter = wantChapter;
             wantChapter = -1;
             cacheChapter(book, chapter);
@@ -295,31 +398,79 @@ void Cache_Task(void *parameter) {
     }
 }
 
-// Set the current player mode
-void AudioPlayer_SetMode(PlayerMode mode) {
+bool AudioPlayer_OpenBook(const Book& book) {
+    long ms = isPlaying ? positionMs() : -1;
     audio.stopSong();
     isPlaying = false;
-    currentMode = mode;
+    playRequest = -1;
+    wantChapter = -1;
+    putPosition(ms);   // the book being left keeps its place
+
+    xSemaphoreTake(bookLock, portMAX_DELAY);
+    bool ok = loadBook(book);
+    xSemaphoreGive(bookLock);
+    playFailed = false;
+    return ok;
 }
 
-// Get the current player mode
-PlayerMode AudioPlayer_GetMode() {
-    return currentMode;
+bool AudioPlayer_HasBook() {
+    return current.id[0] && chapterCount > 0;
 }
 
-// Play the selected book at the saved position, or the selected chapter
+int AudioPlayer_CardBooks(Book* out, int max) {
+    if (!SD_IsAvailable() || !cacheLock) return 0;
+    int n = 0;
+    xSemaphoreTake(cacheLock, portMAX_DELAY);
+    for (int i = 0; i < cachedCount && n < max; i++) {
+        // "/cache/<id>/<chapter>.mp3"
+        const char* p = cachedPath[i] + strlen(CACHE_ROOT) + 1;
+        const char* slash = strchr(p, '/');
+        if (!slash || slash - p >= (int)sizeof(out[0].id)) continue;
+        char id[16];
+        snprintf(id, sizeof(id), "%.*s", (int)(slash - p), p);
+        bool seen = false;
+        for (int j = 0; j < n && !seen; j++) seen = !strcmp(out[j].id, id);
+        if (seen) continue;
+
+        Book& b = out[n++];
+        snprintf(b.id, sizeof(b.id), "%s", id);
+        snprintf(b.title, sizeof(b.title), "Book %s", id);
+        b.author[0] = 0;
+        char info[72];
+        snprintf(info, sizeof(info), "%s/%s/book.txt", CACHE_ROOT, id);
+        File f = SD_MMC.open(info);
+        if (f) {
+            String t = f.readStringUntil('\n');
+            String a = f.readStringUntil('\n');
+            f.close();
+            if (t.length()) snprintf(b.title, sizeof(b.title), "%s", t.c_str());
+            snprintf(b.author, sizeof(b.author), "%s", a.c_str());
+        }
+    }
+    xSemaphoreGive(cacheLock);
+    return n;
+}
+
+// Play the open book at the saved position, or the selected chapter
 bool AudioPlayer_Play() {
     isPlaying = false;
-    uint32_t offset = resumeSec;
-    resumeSec = 0;   // from now on the device is at the position it is playing from
-    return playChapter(selectedBook, selectedChapter, offset);
+    if (!AudioPlayer_HasBook() || selectedChapter >= chapterCount) return false;
+    playRequest = selectedChapter;   // the audio task runs playChapter
+    playFailed = false;
+    return true;
+}
+
+bool AudioPlayer_PlayFailed() {
+    return playFailed;
 }
 
 void AudioPlayer_Stop() {
-    audio.stopSong();
     if (isPlaying) {
-        SavePosition();
+        long ms = positionMs();   // read before stopSong resets the decoder's clock
+        resumeSec = (ms >= 0) ? (ms - chapterStart[selectedChapter]) / 1000 : 0;   // play continues from here
+        saveRequestMs = ms;
     }
+    audio.stopSong();
     isPlaying = false;
 }
 
@@ -341,29 +492,21 @@ bool AudioPlayer_Previous() {
 }
 
 int AudioPlayer_GetListCount() {
-    return (currentMode == MODE_BOOKS) ? bookCount : chapterCount;
+    return chapterCount;
 }
 
 const char* AudioPlayer_GetListLabel(int index) {
-    if (currentMode == MODE_BOOKS) {
-        return (index >= 0 && index < bookCount) ? books[index].title : "";
-    }
     return (index >= 0 && index < chapterCount) ? chapterLabel[index] : "";
 }
 
 int AudioPlayer_GetSelectedIndex() {
-    return (currentMode == MODE_BOOKS) ? selectedBook : selectedChapter;
+    return selectedChapter;
 }
 
 bool AudioPlayer_SetSelected(int index) {
-    if (currentMode == MODE_BOOKS) {
-        if (index < 0 || index >= bookCount) return false;
-        selectedBook = index;
-        return loadBook(index);
-    }
     if (index < 0 || index >= chapterCount) return false;
+    if (index != selectedChapter) resumeSec = 0;   // another chapter starts at its beginning
     selectedChapter = index;
-    resumeSec = 0;   // picking a chapter from the list starts it at the beginning
     return true;
 }
 
@@ -388,8 +531,11 @@ float AudioPlayer_GetProgress() {
 }
 
 const char* AudioPlayer_GetCurrentName() {
-    if (selectedBook < 0 || selectedBook >= bookCount) return "";
-    return books[selectedBook].title;
+    return current.title;
+}
+
+const char* AudioPlayer_GetCurrentAuthor() {
+    return current.author;
 }
 
 void AudioPlayer_SetVolume(uint8_t volume) {

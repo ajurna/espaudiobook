@@ -16,6 +16,14 @@ lives in this file. The firmware only ever talks to the endpoints below.
                                       player caches on the card
   GET  /healthz
 
+Menu routes for the device's library browser. Each answers {"title", "items": [...], "more": bool}; an item
+is {"k": kind, "t": label, ...}: "h" header, "b" book (+id, author), "A" author (+a), "S" series (+a author,
++s series). Lists page with ?offset=&limit= because the device builds at most ~30 rows at a time.
+  GET  /menu/home                       -> Continue listening, Up next in series (BookOrbit's own shelves)
+  GET  /menu/authors                    -> authors with audiobooks, A-Z, "Name (n)"
+  GET  /menu/author?name=               -> that author's series, then books outside a series
+  GET  /menu/series?author=&name=       -> the books of one series in reading order
+
 Run: BOOKORBIT_URL=http://127.0.0.1:3000 python3 sidecar.py
 
 The sidecar holds no credential and stores nothing. Every route needs the caller to bring its own key, so
@@ -33,6 +41,7 @@ is not an option. Every BookOrbit format (M4B/M4A/MP3/OPUS/OGG/FLAC) becomes 48 
 CBR MP3 - one decoder path on the device and exact seek math (6 bytes/ms).
 """
 
+import hashlib
 import json
 import os
 import shutil
@@ -41,6 +50,7 @@ import subprocess
 import threading
 import time
 import tomllib
+import unicodedata
 import uuid
 from datetime import datetime, timezone
 from urllib.error import HTTPError
@@ -99,6 +109,124 @@ def library(bearer):
             if any((f.get("format") or "").lower() in AUDIO_FORMATS for f in b.get("files", []))]
 
 
+# --- library index for the device's menus ----------------------------------------------------------------
+
+INDEX_TTL = 300          # seconds; the whole library is ~4 requests, so a few minutes stale is cheap
+INDEX_PAGE = 200         # books/query rejects larger pages (500 -> 400)
+_INDEX = {}              # sha256(bearer) -> (built_at, [book]); a key only ever sees its own library
+_INDEX_LOCK = threading.Lock()
+
+# Montserrat on the device has ASCII only: anything else draws as a box.
+_PUNCT = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"', "–": "-",
+                        "—": "-", "…": "...", " ": " "})
+
+
+def ascii_text(s):
+    s = (s or "").translate(_PUNCT)
+    return unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode()
+
+
+def series_key(b):
+    try:
+        return (0, float(b["index"]), b["title"].lower())
+    except (TypeError, ValueError):
+        return (1, 0.0, b["title"].lower())   # unnumbered after the numbered ones
+
+
+def audio_only(b):
+    return any((f.get("format") or "").lower() in AUDIO_FORMATS for f in b.get("files", []))
+
+
+def slim(b):
+    return {"id": b["id"], "title": b.get("title") or f"book {b['id']}",
+            "author": (b.get("authors") or ["Unknown"])[0], "series": b.get("seriesName") or None,
+            "index": b.get("seriesIndex")}
+
+
+def library_index(bearer):
+    """Every audiobook the key can see, paged out of books/query and kept briefly in memory."""
+    k = hashlib.sha256(bearer.encode()).hexdigest()
+    with _INDEX_LOCK:
+        hit = _INDEX.get(k)
+        if hit and time.time() - hit[0] < INDEX_TTL:
+            return hit[1]
+    books, page = [], 0
+    while True:
+        r = api("books/query", "POST", {"sort": [{"field": "title", "dir": "asc"}],
+                                        "pagination": {"page": page, "size": INDEX_PAGE}}, bearer=bearer)
+        items = r.get("items") or []
+        books += [slim(b) for b in items if audio_only(b)]
+        page += 1
+        if len(items) < INDEX_PAGE or page * INDEX_PAGE >= (r.get("total") or 0):
+            break
+    with _INDEX_LOCK:
+        _INDEX[k] = (time.time(), books)
+    return books
+
+
+def shelves(bearer, types, limit=20):
+    """BookOrbit's dashboard shelves (continue-listening, up-next-in-series), audiobooks only."""
+    r = api("dashboard/scrollers/batch", "POST",
+            {"items": [{"id": t, "type": t, "limit": limit} for t in types]}, bearer=bearer)
+    out = {t: [] for t in types}
+    for it in r.get("items") or []:
+        if it.get("id") in out and not it.get("failed"):
+            out[it["id"]] = [slim(b) for b in it.get("books") or [] if audio_only(b)]
+    return out
+
+
+def book_item(b, label=None):
+    return {"k": "b", "id": str(b["id"]), "t": ascii_text(label or b["title"]), "author": ascii_text(b["author"])}
+
+
+def menu_page(title, items, offset, limit):
+    limit = max(1, min(limit, 50))
+    return {"title": ascii_text(title), "items": items[offset:offset + limit], "more": offset + limit < len(items)}
+
+
+def menu_home(bearer):
+    s = shelves(bearer, ["continue-listening", "up-next-in-series"])
+    items = []
+    for key, head in (("continue-listening", "Continue listening"), ("up-next-in-series", "Up next in series")):
+        if s[key]:
+            items.append({"k": "h", "t": head})
+            items += [book_item(b) for b in s[key]]
+    return items
+
+
+def menu_authors(bearer):
+    counts = {}
+    for b in library_index(bearer):
+        counts[b["author"]] = counts.get(b["author"], 0) + 1
+    return [{"k": "A", "t": ascii_text(f"{a} ({n})"), "a": a}
+            for a, n in sorted(counts.items(), key=lambda x: ascii_text(x[0]).lower())]
+
+
+def menu_author(name, bearer):
+    mine = [b for b in library_index(bearer) if b["author"] == name]
+    series = {}
+    for b in mine:
+        if b["series"]:
+            series[b["series"]] = series.get(b["series"], 0) + 1
+    items = []
+    if series:
+        items.append({"k": "h", "t": "Series"})
+        items += [{"k": "S", "t": ascii_text(f"{s} ({n})"), "a": name, "s": s}
+                  for s, n in sorted(series.items(), key=lambda x: ascii_text(x[0]).lower())]
+    solo = sorted((b for b in mine if not b["series"]), key=lambda b: b["title"].lower())
+    if solo:
+        items.append({"k": "h", "t": "Books"})
+        items += [book_item(b) for b in solo]
+    return items
+
+
+def menu_series(author, name, bearer):
+    books = sorted((b for b in library_index(bearer) if b["author"] == author and b["series"] == name),
+                   key=series_key)
+    return [book_item(b, f"{b['index']}. {b['title']}" if b["index"] not in (None, "") else b["title"])
+            for b in books]
+
+
 def author_id(name, bearer):
     hits = api(f"authors?q={quote(str(name))}&size=5", bearer=bearer).get("items", [])
     return next((a["id"] for a in hits if (a.get("name") or "").lower() == str(name).lower()),
@@ -123,6 +251,34 @@ def by_author(name, bearer, size=100):
         page += 1
 
 
+PART_MS = 15 * 60 * 1000   # chapter length for books BookOrbit has no chapter markers for
+
+
+def chapters_of(m):
+    """BookOrbit's chapters, or fixed-length parts when it has none (book 1416: one 37 h M4B, chapters []).
+    Without parts the device gets no chapter list, and a track request finds no chapter and transcodes the
+    whole asset as one file. Same shape as BookOrbit's: sequence is the index the device asks for."""
+    if m["chapters"]:
+        return m["chapters"]
+    parts, book_ms = [], 0
+    for a in m["assets"]:
+        # one asset: its length is the book's. Several with no durations: one part each, length unknown.
+        dur = a.get("durationMs") or (m.get("totalDurationMs") if len(m["assets"]) == 1 else 0) or 0
+        offset = 0
+        while True:
+            span = min(PART_MS, dur - offset) if dur else 0
+            n = len(parts)
+            h, mins = divmod((book_ms + offset) // 60000, 60)
+            parts.append({"id": f"part_{n}", "title": f"{h}:{mins:02d}:00", "assetId": a["assetId"],
+                          "sequence": n, "assetOffsetMs": offset,
+                          "startMs": book_ms + offset, "endMs": book_ms + offset + span})
+            offset += span
+            if not dur or offset >= dur:
+                break
+        book_ms += dur
+    return parts
+
+
 def book_detail(book_id, bearer):
     m = api(f"audiobooks/{book_id}/manifest", bearer=bearer)
     sweep(book_id, m["assets"])   # viewing a book is not a cached file, so no book row here
@@ -133,7 +289,7 @@ def book_detail(book_id, bearer):
                           "startMs": c["startMs"], "endMs": c["endMs"],
                           # BookOrbit chapters have no durationMs field (packages/types/src/audiobook.ts:237)
                           "durationMs": c["endMs"] - c["startMs"]}
-                         for c in m["chapters"]]}
+                         for c in chapters_of(m)]}
 
 
 def book_state(book_id, bearer):
@@ -303,6 +459,11 @@ def ffmpeg_cmd(src, dst, from_ms=0, span_ms=0):
         cmd += ["-t", f"{span_ms / 1000:.3f}"]
     return cmd + ["-i", src, "-vn", "-map", "0:a:0", "-af", "aformat=channel_layouts=mono",
                   "-c:a", "libmp3lame", "-ar", str(SAMPLE_RATE), "-b:a", f"{BITRATE_K}k",
+                  # No ID3v2: the audio library can only skip metadata if the stream starts on a frame, and a
+                  # resumed stream already starts mid-file.
+                  # -map_chapters too: an M4B's chapter table becomes ID3 CTOC/CHAP frames, which the audio
+                  # library's tag parser stalls on until its 2.5 s header timeout.
+                  "-map_metadata", "-1", "-map_chapters", "-1", "-id3v2_version", "0",
                   "-f", "mp3", "-y", dst]
 
 
@@ -340,7 +501,7 @@ def chapter_entry(book_id, asset_id, ch_idx, bearer):
     asset = next((a for a in m["assets"] if a["assetId"] == asset_id), None)
     if not asset:
         raise LookupError(f"asset {asset_id} is not in book {book_id}")
-    ch = next((c for c in m["chapters"] if c["assetId"] == asset_id and ch_idx is not None
+    ch = next((c for c in chapters_of(m) if c["assetId"] == asset_id and ch_idx is not None
                and c["sequence"] == ch_idx), None)
     return asset, ch
 
@@ -351,9 +512,17 @@ def ensure_track(book_id, asset_id, ch_idx, bearer):
     disk and downloaded once. The device can only cache what it can verify against a content-length,
     so the file is complete before the first byte is sent."""
     asset, ch = chapter_entry(book_id, asset_id, ch_idx, bearer)
+    dst = cache_path(book_id, asset, ch["sequence"] if ch else "all")
+    if os.path.exists(dst):
+        # The device only waits 2.5 s for the first byte, so a hit must not cost a cache walk or a DB write.
+        with open(dst, "rb") as f:
+            tagged = f.read(3) == b"ID3"
+        if not tagged:
+            return dst
+        # transcoded before tags were stripped: the file name has not changed, so it would be served forever
+        os.remove(dst)
     ext = (asset["format"] or "bin").lower()
     src = f"{stem(book_id, asset)}.{ext}"
-    dst = cache_path(book_id, asset, ch["sequence"] if ch else "all")
     with lock_for(src):
         if not os.path.exists(src):
             os.makedirs(os.path.dirname(src) or ".", exist_ok=True)
@@ -453,6 +622,26 @@ def library_route(b: str = Depends(bearer)):
     return library(b)
 
 
+@app.get("/menu/home")
+def menu_home_route(offset: int = 0, limit: int = 30, b: str = Depends(bearer)):
+    return menu_page("Library", menu_home(b), offset, limit)
+
+
+@app.get("/menu/authors")
+def menu_authors_route(offset: int = 0, limit: int = 30, b: str = Depends(bearer)):
+    return menu_page("Authors", menu_authors(b), offset, limit)
+
+
+@app.get("/menu/author")
+def menu_author_route(name: str, offset: int = 0, limit: int = 30, b: str = Depends(bearer)):
+    return menu_page(name, menu_author(name, b), offset, limit)
+
+
+@app.get("/menu/series")
+def menu_series_route(author: str, name: str, offset: int = 0, limit: int = 30, b: str = Depends(bearer)):
+    return menu_page(name, menu_series(author, name, b), offset, limit)
+
+
 @app.get("/authors")
 def authors(b: str = Depends(bearer)):
     return cached_authors(b)
@@ -511,6 +700,15 @@ def track_by_chapter(book: str, chapter: int, from_ms: int = 0, b: str = Depends
     # the player knows chapter numbers, not asset ids, so resolve here instead of making it fetch the manifest
     ch = book_detail(book, b)["chapters"][chapter]
     return track(book, ch["assetId"], from_ms, chapter, b)
+
+
+@app.get("/prepare")
+def prepare(book: str, chapter: int, b: str = Depends(bearer)):
+    # A stream-only player has no card to fill, so the transcode has to be finished before it asks for
+    # the track - the audio library only waits 2.5 s for the response header and gives up on a cold
+    # chapter (first byte here is a whole source download, 20 s+).
+    ch = book_detail(book, b)["chapters"][chapter]
+    return {"bytes": os.path.getsize(ensure_track(book, ch["assetId"], chapter, b))}
 
 
 def main():

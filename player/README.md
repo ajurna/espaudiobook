@@ -29,6 +29,9 @@ BookOrbit books through the sidecar, play a chapter, cache chapters on the card.
 
 ## Config (`src/config.h`)
 
+Copy `src/config.example.h` to `src/config.h` and fill it in. Git ignores `config.h`: it holds the Wi-Fi
+password and the BookOrbit key.
+
 `SIDECAR_HOST`, `SIDECAR_PORT`, `BOOKORBIT_API_KEY`, `CACHE_ROOT`, `CACHE_INDEX`,
 `CACHE_MAX_KB`, `SAVE_EVERY_SECONDS`, `BYTES_PER_MS`. Wi-Fi and the original display/volume defines
 are unchanged.
@@ -36,10 +39,10 @@ are unchanged.
 ## Build
 
 ```
-pio run -e V1        # PCM5101 (this board); -e V2 is the ES8311 build
+pio run -e V2        # ES8311 (this board); -e V1 is the PCM5101 build
 ```
 
-`lib/lvgl` and `lib/ESP32-audioI2S-master` are junctions to `WS-1.85C/00-❗libraries/` — PlatformIO
+`lib/lvgl`, `lib/ESP32-audioI2S-master`, `lib/Audio_ES8311` and `lib/es8311` are junctions to `WS-1.85C/00-❗libraries/` — PlatformIO
 can't read a `file://` dep path containing `❗`, so the links are the workaround. Recreate them with
 `New-Item -ItemType Junction` if you clone without them.
 

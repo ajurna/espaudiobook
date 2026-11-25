@@ -1,3 +1,5 @@
+// Template: copy to config.h (git ignores it - it holds your Wi-Fi password and BookOrbit key) and fill in
+// the Wi-Fi, sidecar and key lines.
 #pragma once
 
 // WiFi
@@ -28,7 +30,7 @@
 // at /cache/index.txt, which is what gets pruned oldest-first.
 #define CACHE_ROOT "/cache"
 #define CACHE_INDEX "/cache/index.txt"
-#define CACHE_MAX_KB 10000
+#define CACHE_MAX_KB 400000   // 400 MB
 
 // Playback position is saved to BookOrbit through the sidecar while playing.
 #define SAVE_EVERY_SECONDS 30

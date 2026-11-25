@@ -21,8 +21,11 @@ void UIController_UpdateTimeDisplay();
 // Update the progress bar
 void UIController_UpdateProgressBar();
 
-// Update the file/station list
+// Update the chapter list
 void UIController_UpdateList();
+
+// Back to the player screen (from the library menu); play = start the open book at its saved position
+void UIController_ShowPlayer(bool play);
 
 // Callback functions for UI events
 void UI_ModeButtonCallback(lv_event_t *e);

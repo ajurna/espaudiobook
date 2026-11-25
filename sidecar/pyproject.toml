@@ -1,6 +1,6 @@
 [project]
 name = "espaudiobook-sidecar"
-version = "0.1.10"
+version = "0.1.15"
 requires-python = ">=3.13"
 dependencies = ["fastapi", "uvicorn"]
 

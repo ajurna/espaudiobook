@@ -92,8 +92,80 @@ def test_first_pass():
     # a chapter is sliced out of its asset, so the file is chapter-sized, not the whole book
     assert abs(os.path.getsize(dst) - 6000 * sidecar.BYTES_PER_MS) < 4096, f"chapter file {os.path.getsize(dst)} B"
     assert os.path.exists(f"{sidecar.stem('7', asset)}.opus"), "the source stays cached so the next chapter does not re-download"
+    with open(dst, "rb") as f:
+        assert f.read(3) != b"ID3", "no ID3v2 tag: the device's tag parser stalls on an M4B chapter table"
+    # a chapter cached before tags were stripped is transcoded again, not served as it is
+    with open(dst, "r+b") as f:
+        f.write(b"ID3")
+    dst = sidecar.ensure_track("7", "aud_test", 0, "Bearer tok1")
+    with open(dst, "rb") as f:
+        assert f.read(3) != b"ID3", "a tagged cache hit is replaced"
     sidecar.api = real_api
     print("ok: chapter sliced from the cached source, chapter-sized file")
+
+
+def test_parts():
+    # BookOrbit has no chapters for some books (1416: one 37 h M4B); the device still needs chapter-sized tracks
+    total = 133920000
+    m = {"chapters": [], "totalDurationMs": total,
+         "assets": [{"assetId": "aud_one", "durationMs": None, "format": "m4b"}]}
+    parts = sidecar.chapters_of(m)
+    assert len(parts) == -(-total // sidecar.PART_MS), f"{len(parts)} parts"
+    assert [p["sequence"] for p in parts] == list(range(len(parts))), "sequence is the index the device asks for"
+    assert all(a["endMs"] == b["startMs"] for a, b in zip(parts, parts[1:])), "parts are contiguous"
+    assert parts[0]["startMs"] == 0 and parts[-1]["endMs"] == total, "parts cover the whole book"
+    assert all(0 < p["endMs"] - p["startMs"] <= sidecar.PART_MS for p in parts)
+    assert parts[4]["assetOffsetMs"] == 4 * sidecar.PART_MS and parts[4]["title"] == "1:00:00"
+    real = {"chapters": [{"id": "c", "sequence": 0}], "assets": []}
+    assert sidecar.chapters_of(real) is real["chapters"], "BookOrbit's own chapters are used when it has them"
+    print(f"ok: a book with no chapters is split into {len(parts)} parts")
+
+
+def test_menu():
+    # the device's menus: whole library paged out of books/query, grouped author -> series -> books
+    def book(i, title, author, series=None, idx=None, fmt="m4b"):
+        return {"id": i, "title": title, "authors": [author], "seriesName": series, "seriesIndex": idx,
+                "files": [{"format": fmt}]}
+    lib = [book(1, "Words of Radiance", "Brandon Sanderson", "Stormlight", "2"),
+           book(2, "The Way of Kings", "Brandon Sanderson", "Stormlight", "1"),
+           book(3, "Warbreaker", "Brandon Sanderson"),
+           book(4, "An ebook", "Brandon Sanderson", fmt="epub"),
+           book(5, "Ryuu’s Café", "Zoë")]
+    calls = []
+
+    def fake_api(path, method="GET", body=None, timeout=30, bearer=""):
+        calls.append(path)
+        if path == "books/query":
+            p, n = body["pagination"]["page"], body["pagination"]["size"]
+            return {"items": lib[p * n:(p + 1) * n], "total": len(lib)}
+        if path == "dashboard/scrollers/batch":
+            return {"items": [{"id": "continue-listening", "books": [lib[0], lib[3]]},
+                              {"id": "up-next-in-series", "books": []}]}
+        raise AssertionError(path)
+
+    real_api, real_page = sidecar.api, sidecar.INDEX_PAGE
+    sidecar.api, sidecar.INDEX_PAGE = fake_api, 2     # force paging
+    sidecar._INDEX.clear()
+    try:
+        home = sidecar.menu_home("Bearer m")
+        assert [i["t"] for i in home] == ["Continue listening", "Words of Radiance"], home
+        assert home[1]["id"] == "1", "ids go to the device as strings"
+        authors = sidecar.menu_authors("Bearer m")
+        assert [i["t"] for i in authors] == ["Brandon Sanderson (3)", "Zoe (1)"], authors
+        assert calls.count("books/query") == 3, "paged until the last short page"
+        sidecar.menu_authors("Bearer m")
+        assert calls.count("books/query") == 3, "the index is reused, not rebuilt per request"
+        bs = sidecar.menu_author("Brandon Sanderson", "Bearer m")
+        assert [i["t"] for i in bs] == ["Series", "Stormlight (2)", "Books", "Warbreaker"], bs
+        st = sidecar.menu_series("Brandon Sanderson", "Stormlight", "Bearer m")
+        assert [i["t"] for i in st] == ["1. The Way of Kings", "2. Words of Radiance"], st
+        assert sidecar.menu_author("Zoë", "Bearer m")[1]["t"] == "Ryuu's Cafe", "ASCII for the device font"
+        page = sidecar.menu_page("x", list(range(5)), 2, 2)
+        assert page["items"] == [2, 3] and page["more"], page
+    finally:
+        sidecar.api, sidecar.INDEX_PAGE = real_api, real_page
+        sidecar._INDEX.clear()
+    print("ok: menus page the library, group author -> series -> book, ASCII labels")
 
 
 def test_clean():
@@ -193,6 +265,9 @@ def test_http():
     r = c.get("/track?book=7&chapter=1", headers={"authorization": "Bearer tok1"})
     assert calls[-1] == ("7", "asset-2", 1), "the chapter number resolves through the manifest"
     assert r.headers.get("content-type", "").startswith("audio/mpeg"), "the player gets audio, not json"
+    # /prepare is what a stream-only player calls first: it answers only once the file is on disk
+    assert c.get("/prepare?book=7&chapter=1", headers={"authorization": "Bearer tok1"}).json()["bytes"] == 8012, \
+        "/prepare returns after the transcode, so the stream that follows is instant"
     sidecar.ensure_track = real_ensure
 
     def boom(*a, **k):
@@ -217,5 +292,7 @@ if __name__ == "__main__":
     main()
     test_forwarding()
     test_first_pass()
+    test_parts()
+    test_menu()
     test_clean()
     test_http()

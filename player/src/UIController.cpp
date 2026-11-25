@@ -13,11 +13,10 @@
 #include "images.h"
 #include "WiFiManager.h"
 #include "BAT_Driver.h"
+#include "Menu.h"
 #include <time.h>
 #include <sys/time.h> 
 
-// Maximum number of files and stations to display
-const int MAX_FILES = 20;     // Increased to 10
 
 
 // Timer for UI updates
@@ -33,8 +32,9 @@ static uint32_t lastTimeUpdate = 0;
 // Brightness setting
 static int currentBrightness = 40;
 
-// Static buffer for list display - allocate statically to avoid stack issues
-static char listBuffer[1536]; // Increased size but still reasonable
+// Roller options for every chapter (a 37 h book split into parts has 149), in PSRAM
+#define LABEL_CHARS 20
+static char* listBuffer = NULL;
 
 // Set when play fails (no wifi, no sidecar, bad chapter)
 static bool playError = false;
@@ -105,9 +105,6 @@ void UIController_Init() {
     // Set initial brightness
     Set_Backlight(currentBrightness);
 
-    // Start on the book list
-    AudioPlayer_SetMode(MODE_BOOKS);
-
     // Initialize the audio player
     if (AudioPlayer_Init()) {
         Serial.println("Audio player initialized successfully");
@@ -129,7 +126,7 @@ void UIController_Init() {
     AudioPlayer_Stop();
     lv_obj_clear_state(objects.button_playpause, LV_STATE_CHECKED);
 
-    // The book list is the starting view
+    // The top button opens the library; checked is its music-note icon
     lv_obj_add_state(objects.button_mode, LV_STATE_CHECKED);
 
     // Initialize volume and brightness arc controls (visual only)
@@ -145,6 +142,21 @@ void UIController_Init() {
 
     // Initialize battery ADC
     BAT_Init();
+
+    // Boot into the library: there is no book until one is picked there
+    Menu_Init();
+    Menu_Show();
+}
+
+void UIController_ShowPlayer(bool play) {
+    playError = false;
+    UIController_UpdateList();
+    lv_scr_load_anim(objects.main, LV_SCR_LOAD_ANIM_FADE_IN, 150, 0, false);
+    if (play) {
+        bool ok = AudioPlayer_Play();
+        playError = !ok;
+        if (ok) lv_obj_add_state(objects.button_playpause, LV_STATE_CHECKED);
+    }
 }
 
 // Timer callback for UI updates
@@ -221,24 +233,12 @@ void UIController_UpdateUI() {
         }
         lastPlayingState = currentPlaying;
     }
-
-    // Update mode button state only when changed
-    static PlayerMode lastMode = MODE_CHAPTERS;
-    PlayerMode currentMode = AudioPlayer_GetMode();
-    if (currentMode != lastMode) {
-        if (currentMode == MODE_BOOKS) {
-            lv_obj_add_state(objects.button_mode, LV_STATE_CHECKED);
-        } else {
-            lv_obj_add_state(objects.button_mode, LV_STATE_CHECKED);
-        }
-        lastMode = currentMode;
-    }
 }
 
 // Set up event handlers for UI elements
 void UIController_SetupEvents() {
-    // Mode button
-    lv_obj_add_event_cb(objects.button_mode, UI_ModeButtonCallback, LV_EVENT_VALUE_CHANGED, NULL);
+    // Library button (the radio player's mode toggle)
+    lv_obj_add_event_cb(objects.button_mode, UI_ModeButtonCallback, LV_EVENT_CLICKED, NULL);
 
     // Play/Pause button
     lv_obj_add_event_cb(objects.button_playpause, UI_PlayPauseButtonCallback, LV_EVENT_CLICKED, NULL);
@@ -270,7 +270,7 @@ void UIController_SetupEvents() {
 
 // Update the time display - time left in the chapter
 void UIController_UpdateTimeDisplay() {
-    if (playError) {
+    if (playError || AudioPlayer_PlayFailed()) {
         lv_label_set_text(objects.label_playbacktime, "Error !!!");
     } else if (!AudioPlayer_IsPlaying()) {
         lv_label_set_text(objects.label_playbacktime, "--:--");
@@ -288,59 +288,51 @@ void UIController_UpdateProgressBar() {
     int progress = AudioPlayer_IsPlaying() ? (int)(AudioPlayer_GetProgress() * 100) : 0;
     lv_bar_set_value(objects.bar_status, progress, LV_ANIM_ON);
 }
-// Update the book or chapter list
+// Update the chapter list
 void UIController_UpdateList() {
-    memset(listBuffer, 0, sizeof(listBuffer));
+    if (!listBuffer) listBuffer = (char*)ps_malloc(MAX_CHAPTERS * (LABEL_CHARS + 1) + 16);
+    if (!listBuffer) return;
 
-    int itemsToShow = AudioPlayer_GetListCount();
-    if (itemsToShow > MAX_FILES) itemsToShow = MAX_FILES;
-
-    if (itemsToShow == 0) {
-        strcpy(listBuffer, "No books");
+    int count = AudioPlayer_GetListCount();
+    if (count == 0) {
+        strcpy(listBuffer, "No book open");
     } else {
-        char tempName[32];
-        for (int i = 0; i < itemsToShow; i++) {
-            const char* label = AudioPlayer_GetListLabel(i);
-            strncpy(tempName, label, sizeof(tempName) - 1);
-            tempName[sizeof(tempName) - 1] = '\0';
-
+        char* p = listBuffer;
+        for (int i = 0; i < count; i++) {
             // The roller is 229 px wide, so long names are truncated
-            if (strlen(tempName) > 20) {
-                tempName[17] = '.';
-                tempName[18] = '.';
-                tempName[19] = '.';
-                tempName[20] = '\0';
+            const char* label = AudioPlayer_GetListLabel(i);
+            int n = strlen(label);
+            if (n > LABEL_CHARS) {
+                memcpy(p, label, LABEL_CHARS - 3);
+                memcpy(p + LABEL_CHARS - 3, "...", 3);
+                n = LABEL_CHARS;
+            } else {
+                memcpy(p, label, n);
             }
-
-            strcat(listBuffer, tempName);
-            if (i < itemsToShow - 1) strcat(listBuffer, "\n");
+            p += n;
+            *p++ = '\n';
         }
+        p[-1] = 0;   // no newline after the last option
     }
 
     lv_roller_set_options(objects.roller_list, listBuffer, LV_ROLLER_MODE_NORMAL);
 
     int selected = AudioPlayer_GetSelectedIndex();
-    lv_roller_set_selected(objects.roller_list, (selected < itemsToShow) ? selected : 0, LV_ANIM_OFF);
+    lv_roller_set_selected(objects.roller_list, (selected < count) ? selected : 0, LV_ANIM_OFF);
 }
 // UI event callbacks - FORCED AUTO-PLAY FOR NAVIGATION
 
+// Opens the library; playback carries on while you browse
 void UI_ModeButtonCallback(lv_event_t *e) {
-    lv_obj_t *obj = lv_event_get_target(e);
-    bool checked = lv_obj_has_state(obj, LV_STATE_CHECKED);
-
-    // Stop any current playback first
-    AudioPlayer_Stop();
-    lv_obj_clear_state(objects.button_playpause, LV_STATE_CHECKED);
-
-    playError = false;
-
-    // Checked = the book list, unchecked = the chapters of the book that is open
-    AudioPlayer_SetMode(checked ? MODE_BOOKS : MODE_CHAPTERS);
-    // Update the list
-    UIController_UpdateList();
+    lv_obj_add_state(objects.button_mode, LV_STATE_CHECKED);   // it is checkable: keep the music-note icon
+    Menu_Show();
 }
 
 void UI_PlayPauseButtonCallback(lv_event_t *e) {
+    if (!AudioPlayer_HasBook()) {   // nothing to play yet: pick a book first
+        Menu_Show();
+        return;
+    }
     // Toggle playback - only plays when explicitly pressed
     bool isPlaying = AudioPlayer_TogglePlayPause();
     

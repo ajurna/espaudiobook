@@ -1,5 +1,10 @@
+// Modified from Waveshare's example driver: an unmountable card is formatted with 32 KB clusters (see
+// formatCard) instead of by SD_MMC.begin(), which always uses 512-byte clusters.
 #include "SD_Card.h"
 #include "esp_task_wdt.h"
+#include "esp_vfs_fat.h"
+#include "driver/sdmmc_host.h"
+#include "sdmmc_cmd.h"
 
 bool SDCard_Flag = false;
 bool SDCard_Finish = false;
@@ -15,6 +20,42 @@ void SD_D3_Dis(){
 void SD_D3_EN(){
   Set_EXIO(EXIO_PIN4, High);
   vTaskDelay(pdMS_TO_TICKS(5));
+}
+
+// SD_MMC.begin(..., format_if_mount_failed=true) formats with 512-byte clusters: on a 128 GB card that is
+// ~1 GB of FAT to write over the 1-bit bus, minutes of boot. A new SDXC card is exFAT, which this core's
+// FatFs cannot read (FF_FS_EXFAT 0), so it always lands here once. Same slot setup as SD_MMC.begin(),
+// mounted only long enough to format as FAT32 with 32 KB clusters (~16 MB of FAT), then released.
+static bool formatCard() {
+  printf("SD: no FAT filesystem, formatting FAT32 with 32 KB clusters (erases the card)\r\n");
+  sdmmc_host_t host = SDMMC_HOST_DEFAULT();
+  host.slot = SDMMC_HOST_SLOT_1;
+  host.flags = SDMMC_HOST_FLAG_1BIT;
+  host.max_freq_khz = SDMMC_FREQ_DEFAULT;
+
+  sdmmc_slot_config_t slot = SDMMC_SLOT_CONFIG_DEFAULT();
+  slot.clk = (gpio_num_t)SD_CLK_PIN;
+  slot.cmd = (gpio_num_t)SD_CMD_PIN;
+  slot.d0 = (gpio_num_t)SD_D0_PIN;
+  slot.width = 1;
+
+  esp_vfs_fat_sdmmc_mount_config_t cfg = {
+    .format_if_mount_failed = true,   // only formats when there is no FAT filesystem, not on a card error
+    .max_files = 1,
+    .allocation_unit_size = 32 * 1024,
+    .disk_status_check_enable = false,
+    .use_one_fat = false
+  };
+
+  sdmmc_card_t* card = NULL;
+  esp_err_t ret = esp_vfs_fat_sdmmc_mount("/sdcard", &host, &slot, &cfg, &card);
+  if (ret != ESP_OK) {
+    printf("SD: format failed (0x%x)\r\n", ret);
+    return false;
+  }
+  esp_vfs_fat_sdcard_unmount("/sdcard", card);
+  printf("SD: format done\r\n");
+  return true;
 }
 
 esp_err_t SD_Init() {
@@ -37,14 +78,19 @@ esp_err_t SD_Init() {
 
   while (retry_count < 2 && !sd_initialized) {
     esp_task_wdt_reset(); // Feed watchdog
-    sd_initialized = SD_MMC.begin("/sdcard", true, true);
+    sd_initialized = SD_MMC.begin("/sdcard", true, false);   // never formats; formatCard() does that
     if (!sd_initialized) {
       printf("SD init attempt %d failed\r\n", retry_count + 1);
       vTaskDelay(pdMS_TO_TICKS(50)); // Reduced delay
       retry_count++;
     }
   }
-  
+
+  if (!sd_initialized && formatCard()) {
+    esp_task_wdt_reset();
+    sd_initialized = SD_MMC.begin("/sdcard", true, false);
+  }
+
   if (sd_initialized) {
     printf("SD card initialization successful!\r\n");
   } else {

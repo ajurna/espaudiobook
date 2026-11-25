@@ -139,14 +139,14 @@ M4B/M4A cannot be piped (MP4 needs a seekable input), so those chapters are down
 ## 2. Firmware
 
 Libraries: Arduino ESP32 core 2.x/3.x, **LVGL 9.3**, **ESP32-audioI2S**, **ArduinoJson 7**.
-Set `WIFI_SSID`, `WIFI_PASSWORD`, `SIDECAR_URL` (and the cert) in `src/config.h`, then `pio run` and upload.
+Set `WIFI_SSID`, `WIFI_PASSWORD`, `SIDECAR_URL` (and the cert) in `src/config.h` (copy `src/config.example.h`; git ignores `config.h` because it holds the Wi-Fi password and the key), then `pio run` and upload.
 
 Pins (V2): I2S MCK=2 BCK=48 LRCK=38 DOUT=47, codec at I2C addr `0x18` (SDA 11 / SCL 10 from
 `lib/I2C_Driver`), amp enable GPIO15 high, backlight GPIO5, SDMMC CLK=14 CMD=17 D0=16 (4-bit), touch
 INT GPIO4, LCD/touch reset via the TCA9554 expander (EXIO1/EXIO2). For a V1 board (PCM5101) drop the
 codec init and change the pin defines — everything board-specific is in `src/config.h`.
 
-`firmware/lib/*` are Waveshare's Apache-2.0 example drivers, copied unmodified; the app is `src/`
+`firmware/lib/*` are Waveshare's Apache-2.0 example drivers, copied unmodified except `SD_Card` (formats an unreadable card with 32 KB clusters); the app is `src/`
 (`main.cpp` + `SidecarClient` + `AudioPlayer` + `UIController` + `ui.c`). LVGL is not a PlatformIO dep: it is
 the tree the PC sim builds from (`lib_extra_dirs = ../sim`), and `lib/LVGL_Driver/lv_conf.h` is the
 `lv_conf.h` that gets picked up (`LV_OS_NONE`, depth 16). If `sim/lvgl` is not there, use
