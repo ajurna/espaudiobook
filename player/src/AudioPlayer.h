@@ -2,12 +2,22 @@
 #include "Arduino.h"
 
 #define MAX_CHAPTERS 300
-#define MAX_CACHED 200
+#define MAX_CACHED 4000   // chapters the card index tracks (in PSRAM); ~20 GB at 5 MB each
 
 struct Book {
     char id[16];
     char title[64];
     char author[48];
+    char series[64];   // "" outside a series; the card files the book under <author>/<series>/<title>
+};
+
+// A row of "On this card": an author folder (c), a series folder (d) or a book (k), as the menu shows them.
+struct CardEntry {
+    char kind;
+    char name[48];     // folder name
+    char path[160];    // /cache/<author>[/<series>[/<title>]]
+    int count;         // books under an author or series folder
+    Book book;         // k: from its book.txt
 };
 
 bool AudioPlayer_Init();
@@ -19,8 +29,16 @@ void Cache_Task(void *parameter);
 // The book the player holds, picked in the library menu. Both block on HTTP or the card: call them from the
 // menu's worker task, never from the UI task (it is fed by the watchdog).
 bool AudioPlayer_OpenBook(const Book& book);   // stops playback, loads chapters and the saved position
-int AudioPlayer_CardBooks(Book* out, int max);  // books with chapters on the card; -1 while a download holds it
+// "On this card": author folders (author ""), an author's series folders and books outside a series
+// (series ""), or the books of one series. -1 while a download holds the card.
+int AudioPlayer_CardList(const char* author, const char* series, CardEntry* out, int max);
+// Deletes a folder from the card (CACHE_ROOT itself = every cached chapter); stops playback when the open
+// book is inside it. Returns the chapters removed.
+int AudioPlayer_CardDelete(const char* folder);
 bool AudioPlayer_HasBook();
+// Once, after the last chapter ends and the sidecar has marked the book read: true, with the next book in
+// the series in *next when *hasNext. The play position is back at chapter 1, so play is a re-listen.
+bool AudioPlayer_TakeFinished(Book* next, bool* hasNext);
 
 bool AudioPlayer_Play();
 void AudioPlayer_Stop();

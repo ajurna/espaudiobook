@@ -22,8 +22,8 @@ BookOrbit books through the sidecar, play a chapter, cache chapters on the card.
    (`GET /track?book=&chapter=&from_ms=&token=` — the audio library cannot send a header, so the
    key rides in the URL and the sidecar turns it back into a Bearer header for BookOrbit).
 4. The cache task downloads the **next** chapter while you listen. Cache lives in `/cache/<bookId>/`
-   with `cache/index.txt` (`<path> <bytes>`, insert order); over `CACHE_MAX_KB` the oldest entry is
-   dropped, matching the sidecar's rule.
+   with `cache/index.txt` (`<path> <bytes>`, insert order); over `CACHE_CARD_PERCENT` of the card the oldest
+   entry is dropped, matching the sidecar's rule.
 5. Resuming mid-chapter seeks by bytes (`BYTES_PER_MS`), re-anchored to an MP3 sync word like the
    sidecar's `find_start`.
 
@@ -33,7 +33,7 @@ Copy `src/config.example.h` to `src/config.h` and fill it in. Git ignores `confi
 password and the BookOrbit key.
 
 `SIDECAR_HOST`, `SIDECAR_PORT`, `BOOKORBIT_API_KEY`, `CACHE_ROOT`, `CACHE_INDEX`,
-`CACHE_MAX_KB`, `SAVE_EVERY_SECONDS`, `BYTES_PER_MS`. Wi-Fi and the original display/volume defines
+`CACHE_CARD_PERCENT`, `SAVE_EVERY_SECONDS`, `BYTES_PER_MS`. Wi-Fi and the original display/volume defines
 are unchanged.
 
 ## Build

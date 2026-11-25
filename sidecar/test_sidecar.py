@@ -152,6 +152,9 @@ def test_menu():
         if path == "books/query":
             p, n = body["pagination"]["page"], body["pagination"]["size"]
             return {"items": lib[p * n:(p + 1) * n], "total": len(lib)}
+        if path.endswith("/status"):
+            assert method == "PATCH" and body == {"status": "read"}, (method, body)
+            return {"status": "read"}
         if path == "dashboard/scrollers/batch":
             return {"items": [{"id": "continue-listening", "books": [lib[0], lib[3]]},
                               {"id": "up-next-in-series", "books": []}]}
@@ -176,6 +179,14 @@ def test_menu():
         assert sidecar.menu_author("Zoë", "Bearer m")[1]["t"] == "Ryuu's Cafe", "ASCII for the device font"
         page = sidecar.menu_page("x", list(range(5)), 2, 2)
         assert page["items"] == [2, 3] and page["more"], page
+        # the end of a book: marked read, and the next one in the series by number
+        done = sidecar.finish_book("2", "Bearer m")
+        assert "books/2/status" in calls and done["marked"], done
+        assert done["next"] == {"id": "1", "title": "Words of Radiance", "author": "Brandon Sanderson",
+                                "series": "Stormlight"}, done
+        assert st[0]["title"] == "The Way of Kings" and st[0]["series"] == "Stormlight", st[0]
+        assert sidecar.finish_book("1", "Bearer m")["next"] is None, "last in its series"
+        assert sidecar.finish_book("3", "Bearer m")["next"] is None, "not in a series"
     finally:
         sidecar.api, sidecar.INDEX_PAGE = real_api, real_page
         sidecar._INDEX.clear()

@@ -3,20 +3,29 @@
 #include "Sidecar.h"
 #include "UIController.h"
 #include "WiFiManager.h"
+#include "config.h"
 #include <ArduinoJson.h>
 
-// What a list row does when tapped.
+// What a list row does when tapped (long press: options, for the rows that have any).
 //   h header (inert)  b book  A author  S series  N Authors  C On this card  P Now playing
-//   M next page  V previous page  R retry
+//   M next page  V previous page  R retry  L Library (back to home)
+//   c card author folder  d card series folder  k book on the card  X delete (on an options list)
 struct MenuItem {
     char k;
     char id[16];
     char t[64];        // label
-    char a[64];        // author name (A, S, b)
-    char s[96];        // series name (S)
+    char a[64];        // author name (A, S, b, k); author folder (c, d)
+    char s[96];        // series name (S); series folder (d)
+    char title[64];    // b, k: the plain title (a label can carry more, like "5. " or "Next: ")
+    char ser[64];      // b, k: the book's series, for its folder on the card
+    char path[160];    // c, d, k, X: the card folder the row stands for
 };
 
-enum ReqKind : uint8_t { R_HOME, R_AUTHORS, R_AUTHOR, R_SERIES, R_CARD, R_OPEN };
+enum ReqKind : uint8_t {
+    R_HOME, R_AUTHORS, R_AUTHOR, R_SERIES,          // from the sidecar
+    R_CARD, R_CARD_AUTHOR, R_CARD_SERIES,          // from the card's index
+    R_OPEN, R_FINISHED, R_OPTIONS, R_DELETE
+};
 
 struct MenuReq {
     ReqKind kind;
@@ -24,17 +33,19 @@ struct MenuReq {
     char title[48];
     char a[64];
     char s[96];
-    Book book;         // R_OPEN
+    char path[160];    // R_OPTIONS, R_DELETE: the card folder
+    Book book;         // R_OPEN; R_FINISHED: the next book in the series
+    bool hasBook;      // R_FINISHED: there is a next book
     uint32_t gen;
 };
 
 #define PAGE_ROWS 30
-#define MAX_ITEMS (PAGE_ROWS + 8)   // + device rows (Now playing, Browse, More, Previous)
+#define MAX_ITEMS (PAGE_ROWS + 8)   // + device rows (Now playing, Browse, More, Previous, headers)
 #define MAX_DEPTH 8
 
 // Worker -> UI hand-off. The worker builds a list in `work` (its own, no lock: a fetch can take seconds),
 // then publishes it into `pending` under the lock, which is only ever held for a copy. The UI task only
-// try-locks: it is fed by a 5 s watchdog and must never wait on the worker.
+// try-locks: it is fed by the watchdog and must never wait on the worker.
 static MenuItem* work = NULL;
 static int workCount = 0;
 static char workTitle[48];
@@ -45,7 +56,7 @@ static int pendingCount = 0, shownCount = 0;
 static char pendingTitle[48];
 static char pendingStatus[64];
 static bool pendingOpened = false;
-static bool pendingWasOpen = false;   // the answer to R_OPEN: no list, the screen keeps the one it has
+static ReqKind pendingKind = R_HOME;   // R_OPEN and R_DELETE answer with no list: the screen keeps its own
 static uint32_t pendingGen = 0;
 static volatile bool pendingReady = false;
 static SemaphoreHandle_t lock = NULL;
@@ -65,17 +76,27 @@ static const uint32_t ACCENT = 0x2bddce;   // the player's teal
 
 // ---------------------------------------------------------------- worker
 
-static void addItem(char k, const char* t, const char* id = "", const char* a = "", const char* s = "") {
-    if (workCount >= MAX_ITEMS) return;
+static MenuItem* addItem(char k, const char* t, const char* id = "", const char* a = "", const char* s = "") {
+    if (workCount >= MAX_ITEMS) return NULL;
     MenuItem& it = work[workCount++];
+    memset(&it, 0, sizeof(it));
     it.k = k;
     snprintf(it.t, sizeof(it.t), "%s", t ? t : "");
     snprintf(it.id, sizeof(it.id), "%s", id ? id : "");
     snprintf(it.a, sizeof(it.a), "%s", a ? a : "");
     snprintf(it.s, sizeof(it.s), "%s", s ? s : "");
+    return &it;
 }
 
-// The sidecar's {"title","items":[{"k","t","id","a","s","author"}],"more"} into work rows.
+static void addBook(char k, const char* label, const Book& b, const char* path = "") {
+    MenuItem* it = addItem(k, label, b.id, b.author);
+    if (!it) return;
+    snprintf(it->title, sizeof(it->title), "%s", b.title);
+    snprintf(it->ser, sizeof(it->ser), "%s", b.series);
+    snprintf(it->path, sizeof(it->path), "%s", path);
+}
+
+// The sidecar's {"title","items":[{"k","t","id","a","s","author","title","series"}],"more"} into work rows.
 static bool fetchList(const String& path, const MenuReq& r) {
     String body = Sidecar_Get(path.c_str());
     if (!body.length()) return false;
@@ -85,11 +106,45 @@ static bool fetchList(const String& path, const MenuReq& r) {
     for (JsonVariant it : doc["items"].as<JsonArray>()) {
         const char* k = it["k"] | "h";
         // a book row carries its author in "author"; author and series rows carry theirs in "a"
-        addItem(k[0], it["t"] | "", it["id"] | "", it["author"] | (it["a"] | ""), it["s"] | "");
+        MenuItem* m = addItem(k[0], it["t"] | "", it["id"] | "", it["author"] | (it["a"] | ""), it["s"] | "");
+        if (m) {
+            snprintf(m->title, sizeof(m->title), "%s", it["title"] | (it["t"] | ""));
+            snprintf(m->ser, sizeof(m->ser), "%s", it["series"] | "");
+        }
     }
     if (doc["more"] | false) addItem('M', "More  " LV_SYMBOL_DOWN);
     if (!r.title[0]) snprintf(workTitle, sizeof(workTitle), "%s", doc["title"] | "");
     return true;
+}
+
+// "On this card", built from the card's index the same way the library builds author -> series -> book.
+static void cardList(const MenuReq& r) {
+    CardEntry* e = (CardEntry*)ps_malloc(sizeof(CardEntry) * PAGE_ROWS);
+    int n = e ? AudioPlayer_CardList(r.a, r.s, e, PAGE_ROWS) : 0;
+    if (n < 0) {
+        snprintf(workStatus, sizeof(workStatus), "Card busy downloading");
+        addItem('R', LV_SYMBOL_REFRESH "  Retry");
+    } else if (!n) {
+        snprintf(workStatus, sizeof(workStatus), "Nothing on the card yet");
+    }
+    bool folders = false, books = false;
+    for (int i = 0; i < n; i++) (e[i].kind == 'k' ? books : folders) = true;
+    char label[64];
+    for (int i = 0; i < n; i++) {
+        if (r.kind == R_CARD_AUTHOR && folders && books && (i == 0 || e[i].kind != e[i - 1].kind)) {
+            addItem('h', e[i].kind == 'k' ? "Books" : "Series");
+        }
+        if (e[i].kind == 'k') {
+            addBook('k', e[i].book.title, e[i].book, e[i].path);
+        } else {
+            snprintf(label, sizeof(label), "%s (%d)", e[i].name, e[i].count);
+            MenuItem* m = addItem(e[i].kind, label, "", e[i].kind == 'c' ? e[i].name : r.a,
+                                  e[i].kind == 'd' ? e[i].name : "");
+            if (m) snprintf(m->path, sizeof(m->path), "%s", e[i].path);
+        }
+    }
+    free(e);
+    if (n > 0) snprintf(workStatus, sizeof(workStatus), "Hold a row for options");
 }
 
 static void publish(const MenuReq& r, bool opened) {
@@ -99,7 +154,7 @@ static void publish(const MenuReq& r, bool opened) {
     snprintf(pendingTitle, sizeof(pendingTitle), "%s", workTitle);
     snprintf(pendingStatus, sizeof(pendingStatus), "%s", workStatus);
     pendingOpened = opened;
-    pendingWasOpen = (r.kind == R_OPEN);
+    pendingKind = r.kind;
     pendingGen = r.gen;
     pendingReady = true;
     xSemaphoreGive(lock);
@@ -114,17 +169,27 @@ static void run(const MenuReq& r) {
     if (r.kind == R_OPEN) {
         opened = AudioPlayer_OpenBook(r.book);
         if (!opened) snprintf(workStatus, sizeof(workStatus), "Could not open that book");
-    } else if (r.kind == R_CARD) {
-        Book* books = (Book*)ps_malloc(sizeof(Book) * PAGE_ROWS);
-        int n = books ? AudioPlayer_CardBooks(books, PAGE_ROWS) : 0;
-        for (int i = 0; i < n; i++) addItem('b', books[i].title, books[i].id, books[i].author);
-        free(books);
-        if (n < 0) {
-            snprintf(workStatus, sizeof(workStatus), "Card busy downloading");
-            addItem('R', LV_SYMBOL_REFRESH "  Retry");
-        } else if (!n) {
-            snprintf(workStatus, sizeof(workStatus), "Nothing on the card yet");
+    } else if (r.kind == R_FINISHED) {
+        addItem('h', r.a);   // the book that just ended
+        if (r.hasBook) {
+            char label[96];
+            snprintf(label, sizeof(label), LV_SYMBOL_PLAY "  Next: %s", r.book.title);
+            addBook('b', label, r.book);
+        } else {
+            snprintf(workStatus, sizeof(workStatus), "No next book in this series");
         }
+        addItem('L', LV_SYMBOL_LIST "  Library");
+    } else if (r.kind == R_OPTIONS) {
+        addItem('h', r.a);   // what the options are for
+        bool all = !strcmp(r.path, CACHE_ROOT);
+        MenuItem* x = addItem('X', all ? LV_SYMBOL_TRASH "  Delete everything" : LV_SYMBOL_TRASH "  Delete from card");
+        if (x) snprintf(x->path, sizeof(x->path), "%s", r.path);
+        snprintf(workStatus, sizeof(workStatus), "Chapters download again when played");
+    } else if (r.kind == R_DELETE) {
+        int n = AudioPlayer_CardDelete(r.path);
+        snprintf(workStatus, sizeof(workStatus), "Deleted %d chapters", n);
+    } else if (r.kind == R_CARD || r.kind == R_CARD_AUTHOR || r.kind == R_CARD_SERIES) {
+        cardList(r);
     } else {
         String path;
         String page = "offset=" + String(r.offset) + "&limit=" + String(PAGE_ROWS);
@@ -155,12 +220,16 @@ static void run(const MenuReq& r) {
     publish(r, opened);
 }
 
+static bool needsNetwork(ReqKind k) {
+    return k == R_HOME || k == R_AUTHORS || k == R_AUTHOR || k == R_SERIES;
+}
+
 static void Menu_Task(void* parameter) {
     MenuReq r;
     while (true) {
         if (xQueueReceive(queue, &r, portMAX_DELAY) != pdTRUE) continue;
         // Wi-Fi comes up a few seconds after boot: hold the first list until it does, then fetch.
-        for (int i = 0; i < 40 && !WiFi_IsConnected() && r.kind != R_CARD && r.kind != R_OPEN; i++) {
+        for (int i = 0; i < 40 && !WiFi_IsConnected() && needsNetwork(r.kind); i++) {
             vTaskDelay(pdMS_TO_TICKS(250));
             MenuReq newer;
             if (xQueuePeek(queue, &newer, 0) == pdTRUE) break;   // the user already moved on
@@ -173,7 +242,7 @@ static void Menu_Task(void* parameter) {
 
 static void request(MenuReq r) {
     r.gen = ++gen;
-    lv_label_set_text(statusLabel, r.kind == R_OPEN ? "Opening..." : "Loading...");
+    lv_label_set_text(statusLabel, r.kind == R_OPEN ? "Opening..." : r.kind == R_DELETE ? "Deleting..." : "Loading...");
     xQueueOverwrite(queue, &r);
 }
 
@@ -212,29 +281,66 @@ static void backCallback(lv_event_t* e) {
     goBack();
 }
 
+static void openBook(const MenuItem& it) {
+    MenuReq r = make(R_OPEN, "");
+    snprintf(r.book.id, sizeof(r.book.id), "%s", it.id);
+    snprintf(r.book.title, sizeof(r.book.title), "%s", it.title[0] ? it.title : it.t);
+    snprintf(r.book.author, sizeof(r.book.author), "%s", it.a);
+    snprintf(r.book.series, sizeof(r.book.series), "%s", it.ser);
+    request(r);   // not pushed: opening a book is not a place to come back to
+}
+
 static void rowCallback(lv_event_t* e) {
     int i = (int)(intptr_t)lv_event_get_user_data(e);
     if (i < 0 || i >= shownCount) return;
     const MenuItem& it = shown[i];
     switch (it.k) {
-        case 'b': {
-            MenuReq r = make(R_OPEN, "");
-            snprintf(r.book.id, sizeof(r.book.id), "%s", it.id);
-            snprintf(r.book.title, sizeof(r.book.title), "%s", it.t);
-            snprintf(r.book.author, sizeof(r.book.author), "%s", it.a);
-            request(r);   // not pushed: opening a book is not a place to come back to
+        case 'b':
+        case 'k':
+            if (it.id[0]) openBook(it);
             break;
-        }
         case 'A': push(make(R_AUTHOR, it.a, it.a)); break;
         case 'S': push(make(R_SERIES, it.s, it.a, it.s)); break;
         case 'N': push(make(R_AUTHORS, "Authors")); break;
         case 'C': push(make(R_CARD, "On this card")); break;
+        case 'c': push(make(R_CARD_AUTHOR, it.a, it.a)); break;
+        case 'd': push(make(R_CARD_SERIES, it.s, it.a, it.s)); break;
+        case 'X': {
+            MenuReq r = make(R_DELETE, "");
+            snprintf(r.path, sizeof(r.path), "%s", it.path);
+            request(r);   // answered by popping the options and refreshing the list under them
+            break;
+        }
         case 'P': UIController_ShowPlayer(false); break;
+        case 'L': depth = 1; requestTop(); break;
         case 'M': stack[depth - 1].offset += PAGE_ROWS; requestTop(); break;
         case 'V': stack[depth - 1].offset = max(0, stack[depth - 1].offset - PAGE_ROWS); requestTop(); break;
         case 'R': requestTop(); break;
         default: break;
     }
+}
+
+// Long press: options for what the row stands for. Card rows (and On this card itself) can be deleted.
+static void rowLongCallback(lv_event_t* e) {
+    int i = (int)(intptr_t)lv_event_get_user_data(e);
+    if (i < 0 || i >= shownCount) return;
+    const MenuItem& it = shown[i];
+    MenuReq r;
+    switch (it.k) {
+        case 'c':
+        case 'd':
+        case 'k':
+            r = make(R_OPTIONS, "Options", it.k == 'k' ? (it.title[0] ? it.title : it.t) : it.t);
+            snprintf(r.path, sizeof(r.path), "%s", it.path);
+            break;
+        case 'C':
+            r = make(R_OPTIONS, "Options", "Everything on the card");
+            snprintf(r.path, sizeof(r.path), "%s", CACHE_ROOT);
+            break;
+        default:
+            return;
+    }
+    push(r);
 }
 
 static void rebuild() {
@@ -250,7 +356,9 @@ static void rebuild() {
             lv_obj_add_style(row, &rowStyle, 0);
             lv_obj_add_style(row, &rowPressed, LV_STATE_PRESSED);
             lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
-            lv_obj_add_event_cb(row, rowCallback, LV_EVENT_CLICKED, (void*)(intptr_t)i);
+            // SHORT_CLICKED, not CLICKED: LVGL also sends CLICKED on the release that ends a long press
+            lv_obj_add_event_cb(row, rowCallback, LV_EVENT_SHORT_CLICKED, (void*)(intptr_t)i);
+            lv_obj_add_event_cb(row, rowLongCallback, LV_EVENT_LONG_PRESSED, (void*)(intptr_t)i);
         }
     }
     lv_obj_scroll_to_y(list, 0, LV_ANIM_OFF);
@@ -261,9 +369,10 @@ static void poll(lv_timer_t* t) {
     if (xSemaphoreTake(lock, 0) != pdTRUE) return;   // the worker is mid-copy: next tick (100 ms)
     pendingReady = false;
     bool current = (pendingGen == gen);   // an older answer: the user has already asked for something else
-    bool wasOpen = pendingWasOpen;
+    ReqKind kind = pendingKind;
     bool opened = pendingOpened;
-    if (current && !wasOpen) {
+    bool hasList = kind != R_OPEN && kind != R_DELETE;
+    if (current && hasList) {
         memcpy(shown, pending, sizeof(MenuItem) * pendingCount);
         shownCount = pendingCount;
         lv_label_set_text(titleLabel, pendingTitle);
@@ -272,8 +381,15 @@ static void poll(lv_timer_t* t) {
     xSemaphoreGive(lock);
 
     if (!current) return;
-    if (opened) UIController_ShowPlayer(true);
-    else if (!wasOpen) rebuild();
+    if (opened) {
+        if (depth > 1 && stack[depth - 1].kind == R_FINISHED) depth--;   // done with it: back is home again
+        UIController_ShowPlayer(true);
+    } else if (kind == R_DELETE) {
+        if (depth > 1 && stack[depth - 1].kind == R_OPTIONS) depth--;   // back to the list it was deleted from
+        requestTop();
+    } else if (hasList) {
+        rebuild();
+    }
 }
 
 void Menu_Init() {
@@ -353,5 +469,16 @@ void Menu_Init() {
 
 void Menu_Show() {
     if (depth > 0 && stack[depth - 1].kind == R_HOME) requestTop();   // Now playing may have changed
+    lv_scr_load_anim(screen, LV_SCR_LOAD_ANIM_FADE_IN, 150, 0, false);
+}
+
+void Menu_ShowFinished(const char* title, const Book* next) {
+    depth = 1;   // over home, so back (or Library) lands on a refreshed home with Up next in series
+    MenuReq r = make(R_FINISHED, "Finished", title);
+    if (next) {
+        r.book = *next;
+        r.hasBook = true;
+    }
+    push(r);
     lv_scr_load_anim(screen, LV_SCR_LOAD_ANIM_FADE_IN, 150, 0, false);
 }

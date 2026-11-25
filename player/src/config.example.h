@@ -30,7 +30,7 @@
 // at /cache/index.txt, which is what gets pruned oldest-first.
 #define CACHE_ROOT "/cache"
 #define CACHE_INDEX "/cache/index.txt"
-#define CACHE_MAX_KB 400000   // 400 MB
+#define CACHE_CARD_PERCENT 80   // share of the card the chapter cache may fill (less if other files use it)
 
 // Playback position is saved to BookOrbit through the sidecar while playing.
 #define SAVE_EVERY_SECONDS 30

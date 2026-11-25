@@ -1,5 +1,6 @@
 #pragma once
 #include <lvgl.h>
+#include "AudioPlayer.h"
 
 // Library browser: a full-screen list on its own LVGL screen. Home (Now playing, Continue listening, Up next in
 // series, Authors, On this card) -> author -> series -> book. Lists come from the sidecar's /menu routes, fetched
@@ -7,3 +8,5 @@
 
 void Menu_Init();
 void Menu_Show();   // switch to the menu screen; it keeps its place between visits
+// The book ended: a Finished screen with "Next: <title>" (when the series has one) and Library.
+void Menu_ShowFinished(const char* title, const Book* next);

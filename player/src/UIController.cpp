@@ -197,6 +197,15 @@ void UIController_UpdateUI() {
         UIController_UpdateList();
     }
 
+    // The audio task finished the book (and the sidecar marked it read): show Finished / Next in series
+    Book next;
+    bool hasNext = false;
+    if (AudioPlayer_TakeFinished(&next, &hasNext)) {
+        lv_obj_clear_state(objects.button_playpause, LV_STATE_CHECKED);
+        UIController_UpdateList();   // the position is back at chapter 1
+        Menu_ShowFinished(AudioPlayer_GetCurrentName(), hasNext ? &next : NULL);
+    }
+
     static int lastSelectedIndex = -1;
     int selectedIndex = AudioPlayer_GetSelectedIndex();
     if (selectedIndex != lastSelectedIndex) {

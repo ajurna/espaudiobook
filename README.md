@@ -91,9 +91,10 @@ pass-through and a book row only exists while that book has cached audio.
 
 Cache is cleaned on its own. Opening a book drops entries no live asset points at — stale etag (the
 file was re-processed by BookOrbit) or an asset/book deleted upstream — and `CACHE_MAX_BYTES`
-evicts oldest-first after each transcode. On the card the same idea in manifest order: `CACHE_MAX_KB`
-(400000, i.e. 400 MB) drops the earliest cached chapter before a new one is written, because SDFS
-gives the device no free-space or file-time information.
+evicts oldest-first after each transcode. On the card the same idea in manifest order: the cap is
+`CACHE_CARD_PERCENT` (80) of the card, less if other files already use it, and the earliest cached chapter is
+dropped before a new one goes over it. Chapters on the card are named by where they start in the book
+(`/cache/<bookId>/<startMs>.mp3`).
 
 ### Authentication
 

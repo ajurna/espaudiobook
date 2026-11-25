@@ -6,7 +6,8 @@ String Sidecar_Get(const char* path);
 String Sidecar_Put(const char* path, const char* body);
 
 // Bytes on the card, because the audio library builds its own request line and cannot add a header.
-long Sidecar_Download(const char* path, const char* saveTo);
+// cancel: polled between blocks; when it turns true the download stops and the partial file is removed.
+long Sidecar_Download(const char* path, const char* saveTo, const volatile bool* cancel = NULL);
 void Sidecar_StreamUrl(char* out, int n, const char* bookId, int chapter, int fromMs);
 
 // Percent-encodes a query value (author and series names carry spaces, ':' and UTF-8).

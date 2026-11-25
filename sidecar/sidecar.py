@@ -20,9 +20,11 @@ Menu routes for the device's library browser. Each answers {"title", "items": [.
 is {"k": kind, "t": label, ...}: "h" header, "b" book (+id, author), "A" author (+a), "S" series (+a author,
 +s series). Lists page with ?offset=&limit= because the device builds at most ~30 rows at a time.
   GET  /menu/home                       -> Continue listening, Up next in series (BookOrbit's own shelves)
+                                           (book rows also carry "title" and "series" for the card folders)
   GET  /menu/authors                    -> authors with audiobooks, A-Z, "Name (n)"
   GET  /menu/author?name=               -> that author's series, then books outside a series
   GET  /menu/series?author=&name=       -> the books of one series in reading order
+  PUT  /books/{id}/finished             -> marks the book read in BookOrbit; {"marked", "next": book|null}
 
 Run: BOOKORBIT_URL=http://127.0.0.1:3000 python3 sidecar.py
 
@@ -176,7 +178,9 @@ def shelves(bearer, types, limit=20):
 
 
 def book_item(b, label=None):
-    return {"k": "b", "id": str(b["id"]), "t": ascii_text(label or b["title"]), "author": ascii_text(b["author"])}
+    # title and series too: the device files a book on its card as <author>/<series>/<title>
+    return {"k": "b", "id": str(b["id"]), "t": ascii_text(label or b["title"]), "title": ascii_text(b["title"]),
+            "author": ascii_text(b["author"]), "series": ascii_text(b["series"] or "")}
 
 
 def menu_page(title, items, offset, limit):
@@ -225,6 +229,31 @@ def menu_series(author, name, bearer):
                    key=series_key)
     return [book_item(b, f"{b['index']}. {b['title']}" if b["index"] not in (None, "") else b["title"])
             for b in books]
+
+
+def next_in_series(book_id, bearer):
+    """The next audiobook in the same series by series number, or None (no series, unnumbered, last one)."""
+    lib = library_index(bearer)
+    me = next((b for b in lib if str(b["id"]) == str(book_id)), None)
+    if not me or not me["series"] or series_key(me)[0]:
+        return None
+    later = [b for b in lib if b["series"] == me["series"] and b["author"] == me["author"]
+             and not series_key(b)[0] and series_key(b)[1] > series_key(me)[1]]
+    return min(later, key=series_key) if later else None
+
+
+def finish_book(book_id, bearer):
+    # BookOrbit's web app marks a book finished with this PATCH; a position at 100% alone does not move it
+    # off Continue listening or onto Up next in series.
+    try:
+        api(f"books/{book_id}/status", "PATCH", {"status": "read"}, bearer=bearer)
+        marked = True
+    except HTTPError:
+        marked = False          # e.g. a read-only key: the device still shows Finished and the next book
+    nxt = next_in_series(book_id, bearer)
+    return {"marked": marked, "next": {"id": str(nxt["id"]), "title": ascii_text(nxt["title"]),
+                                       "author": ascii_text(nxt["author"]),
+                                       "series": ascii_text(nxt["series"] or "")} if nxt else None}
 
 
 def author_id(name, bearer):
@@ -713,6 +742,11 @@ async def put_book_state(book_id: str, request: Request, b: str = Depends(bearer
     body = await read_body(request)
     return save_state(book_id, body["assetId"], int(body["positionMs"]), b)
 
+
+
+@app.put("/books/{book_id}/finished")
+def put_book_finished(book_id: str, b: str = Depends(bearer)):
+    return finish_book(book_id, b)
 
 
 @app.get("/track/{book_id}/{asset_id}")
