@@ -14,6 +14,7 @@
 #include "WiFiManager.h"
 #include "BAT_Driver.h"
 #include "Menu.h"
+#include <Preferences.h>
 #include <time.h>
 #include <sys/time.h> 
 
@@ -97,10 +98,26 @@ static void UI_BriVolArcPressedCallback(lv_event_t *e);
 static void UI_BriVolLabelCallback(lv_event_t *e);
 static void UpdateBriVolDisplay();
 
+// Volume and brightness survive a reboot in NVS ("player" namespace). Written when the arc is let go,
+// and only if the value changed: flash sectors wear, and a drag fires dozens of value changes.
+static Preferences prefs;
+
+static void SaveSettings() {
+    uint8_t volume = AudioPlayer_GetVolume();
+    if (prefs.getUChar("volume", 255) != volume) prefs.putUChar("volume", volume);
+    if (prefs.getUChar("brightness", 255) != currentBrightness) prefs.putUChar("brightness", currentBrightness);
+}
+
 // Initialize the UI controller
 void UIController_Init() {
+    prefs.begin("player", false);
+    uint8_t volume = prefs.getUChar("volume", DEFAULT_VOLUME);
+    currentBrightness = prefs.getUChar("brightness", currentBrightness);
+    if (currentBrightness < MIN_BRIGHTNESS) currentBrightness = MIN_BRIGHTNESS;
+    if (currentBrightness > MAX_BRIGHTNESS) currentBrightness = MAX_BRIGHTNESS;
+
     // Set initial volume using audio object directly
-    AudioPlayer_SetVolume(10);
+    AudioPlayer_SetVolume(volume);
 
     // Set initial brightness
     Set_Backlight(currentBrightness);
@@ -272,11 +289,12 @@ void UIController_SetupEvents() {
 void UIController_UpdateTimeDisplay() {
     if (playError || AudioPlayer_PlayFailed()) {
         lv_label_set_text(objects.label_playbacktime, "Error !!!");
-    } else if (!AudioPlayer_IsPlaying()) {
+    } else if (!AudioPlayer_HasBook()) {
         lv_label_set_text(objects.label_playbacktime, "--:--");
     } else {
+        // paused: time left from where play will pick up
         uint32_t total = AudioPlayer_GetTotalDuration();
-        uint32_t elapsed = AudioPlayer_GetElapsedTime();
+        uint32_t elapsed = AudioPlayer_GetPosition();
         uint32_t remaining = (total > elapsed) ? (total - elapsed) : 0;
         snprintf(timeDisplayBuffer, sizeof(timeDisplayBuffer), "-%02d:%02d",
                 remaining / 60, remaining % 60);
@@ -285,7 +303,7 @@ void UIController_UpdateTimeDisplay() {
 }
 // Update the progress bar - progress through the chapter
 void UIController_UpdateProgressBar() {
-    int progress = AudioPlayer_IsPlaying() ? (int)(AudioPlayer_GetProgress() * 100) : 0;
+    int progress = AudioPlayer_HasBook() ? (int)(AudioPlayer_GetProgress() * 100) : 0;
     lv_bar_set_value(objects.bar_status, progress, LV_ANIM_ON);
 }
 // Update the chapter list
@@ -334,11 +352,13 @@ void UI_PlayPauseButtonCallback(lv_event_t *e) {
         return;
     }
     // Toggle playback - only plays when explicitly pressed
+    bool wasPlaying = AudioPlayer_IsPlaying();
     bool isPlaying = AudioPlayer_TogglePlayPause();
-    
-    playError = !isPlaying;   // nothing to play, or the sidecar was not reachable
-    // Update button state
-    lv_obj_add_state(objects.button_playpause, isPlaying ? LV_STATE_CHECKED : 0);
+
+    // A pause also returns "not playing"; only a play that could not start is an error
+    playError = !wasPlaying && !isPlaying;
+    if (isPlaying) lv_obj_add_state(objects.button_playpause, LV_STATE_CHECKED);
+    else lv_obj_clear_state(objects.button_playpause, LV_STATE_CHECKED);
 }
 
 // WITH FORCED AUTO-PLAY: Next button definitely plays the next track
@@ -431,6 +451,7 @@ static void UI_BriVolArcPressedCallback(lv_event_t *e) {
     } else if (code == LV_EVENT_RELEASED) {
         arcBeingAdjusted = false;
         arcAdjustEndTime = millis();  // Start debounce timer
+        SaveSettings();
     }
 }
 

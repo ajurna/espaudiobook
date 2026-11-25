@@ -22,10 +22,16 @@ bool sd_card_available = false;
 
 // Task handles
 TaskHandle_t ui_task_handle = NULL;
+
+// The UI task stamps this every loop. The task watchdog only says *that* it stopped (it prints the idle
+// task's backtrace), so DriverTask prints every task's backtrace when the stamp is 3 s old - decode them
+// with `pio device monitor -f esp32_exception_decoder`.
+volatile uint32_t uiBeat = 0;
 TaskHandle_t driver_task_handle = NULL;
 
 // Add watchdog timer functions
 #include "esp_task_wdt.h"
+#include "esp_debug_helpers.h"
 
 void Driver_Loop(void *parameter)
 {
@@ -37,6 +43,17 @@ void Driver_Loop(void *parameter)
     {
         // Reset the watchdog timer
         esp_task_wdt_reset();
+
+        static bool stallReported = false;
+        uint32_t beat = uiBeat;   // read before millis(): the other way round can wrap to a huge "stall"
+        uint32_t quiet = millis() - beat;
+        if (beat && quiet > 3000 && !stallReported) {
+            stallReported = true;   // once per stall: the watchdog reboots at 15 s
+            Serial.printf("UI task stalled for %u ms; backtraces of every task:\n", (unsigned)quiet);
+            esp_backtrace_print_all_tasks(24);
+        } else if (quiet < 1000) {
+            stallReported = false;
+        }
 
         // Regular system tasks
         BAT_Get_Volts();
@@ -66,6 +83,7 @@ void UI_Task(void *parameter)
     {
         // Reset the watchdog timer
         esp_task_wdt_reset();
+        uiBeat = millis();
         
         // Update the LVGL UI - use try/catch to prevent crashes
         try {
@@ -121,7 +139,9 @@ void setup()
         .idle_core_mask = (1 << 0),     // Bitmask of cores that can trigger idle timeout
         .trigger_panic = true           // Trigger panic on timeout
     };
-    esp_task_wdt_init(&wdt_config);
+    // The Arduino core has already started the watchdog (5 s): init fails with "already initialized", so the
+    // 15 s above only applies through reconfigure.
+    if (esp_task_wdt_init(&wdt_config) == ESP_ERR_INVALID_STATE) esp_task_wdt_reconfigure(&wdt_config);
 
     // PRIORITY 1: Get display working first (user feedback)
     Serial.println("Init drivers...");

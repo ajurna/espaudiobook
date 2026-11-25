@@ -251,15 +251,44 @@ def by_author(name, bearer, size=100):
         page += 1
 
 
-PART_MS = 15 * 60 * 1000   # chapter length for books BookOrbit has no chapter markers for
+PART_MS = 15 * 60 * 1000          # part length for books without usable chapter markers
+LONG_CHAPTER_MS = 2 * PART_MS     # longer chapters are split: 30 min is ~11 MB, about what the device fetches
+                                  # inside its 60 s download timeout
+
+
+def clock(ms):
+    h, mins = divmod(ms // 60000, 60)
+    return f"{h}:{mins:02d}"
+
+
+def split_long(chapters):
+    """BookOrbit's chapters, with any chapter over LONG_CHAPTER_MS cut into equal parts of at most PART_MS
+    (book 6674: a 20 s "001" then one 11 h chapter, which would be a 239 MB file). A part's title leads
+    with its start time so the device's 20-character roller rows stay distinct. Renumbered: sequence is
+    the index the device asks for."""
+    out = []
+    for c in chapters:
+        span = c["endMs"] - c["startMs"]
+        if span <= LONG_CHAPTER_MS:
+            out.append({**c, "sequence": len(out)})
+            continue
+        n = -(-span // PART_MS)
+        step = -(-span // n)
+        for off in range(0, span, step):
+            start = c["startMs"] + off
+            out.append({**c, "id": f"{c['id']}_{off // 1000}", "title": f"{clock(start)} {c['title']}",
+                        "sequence": len(out), "assetOffsetMs": (c.get("assetOffsetMs") or 0) + off,
+                        "startMs": start, "endMs": start + min(step, span - off)})
+    return out
 
 
 def chapters_of(m):
-    """BookOrbit's chapters, or fixed-length parts when it has none (book 1416: one 37 h M4B, chapters []).
-    Without parts the device gets no chapter list, and a track request finds no chapter and transcodes the
-    whole asset as one file. Same shape as BookOrbit's: sequence is the index the device asks for."""
+    """BookOrbit's chapters (long ones split, see split_long), or fixed-length parts when it has none (book
+    1416: one 37 h M4B, chapters []). Without parts the device gets no chapter list, and a track request
+    finds no chapter and transcodes the whole asset as one file. Same shape as BookOrbit's: sequence is the
+    index the device asks for."""
     if m["chapters"]:
-        return m["chapters"]
+        return split_long(m["chapters"])
     parts, book_ms = [], 0
     for a in m["assets"]:
         # one asset: its length is the book's. Several with no durations: one part each, length unknown.
@@ -268,8 +297,7 @@ def chapters_of(m):
         while True:
             span = min(PART_MS, dur - offset) if dur else 0
             n = len(parts)
-            h, mins = divmod((book_ms + offset) // 60000, 60)
-            parts.append({"id": f"part_{n}", "title": f"{h}:{mins:02d}:00", "assetId": a["assetId"],
+            parts.append({"id": f"part_{n}", "title": f"{clock(book_ms + offset)}:00", "assetId": a["assetId"],
                           "sequence": n, "assetOffsetMs": offset,
                           "startMs": book_ms + offset, "endMs": book_ms + offset + span})
             offset += span
@@ -512,7 +540,10 @@ def ensure_track(book_id, asset_id, ch_idx, bearer):
     disk and downloaded once. The device can only cache what it can verify against a content-length,
     so the file is complete before the first byte is sent."""
     asset, ch = chapter_entry(book_id, asset_id, ch_idx, bearer)
-    dst = cache_path(book_id, asset, ch["sequence"] if ch else "all")
+    # named by the slice it holds, not by chapter number: numbers move when chapters are split, and a file
+    # named "_1" from before would be served for a different stretch of the book
+    span = (ch["endMs"] - ch["startMs"]) if ch else 0
+    dst = cache_path(book_id, asset, f"{(ch or {}).get('assetOffsetMs') or 0}+{span}" if ch else "all")
     if os.path.exists(dst):
         # The device only waits 2.5 s for the first byte, so a hit must not cost a cache walk or a DB write.
         with open(dst, "rb") as f:
@@ -530,8 +561,7 @@ def ensure_track(book_id, asset_id, ch_idx, bearer):
             with open_asset(book_id, asset_id, bearer) as r, open(src, "wb") as f:
                 shutil.copyfileobj(r, f)
     with lock_for(dst):
-        span = (ch["endMs"] - ch["startMs"]) if ch else 0
-        transcode(src, dst, (ch or {}).get("assetOffsetMs", 0), span)
+        transcode(src, dst, (ch or {}).get("assetOffsetMs") or 0, span)
         evict(dst)
         add_entry(book_id, asset, ch["sequence"] if ch else 0, dst, bearer)
         return dst

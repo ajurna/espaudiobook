@@ -32,7 +32,13 @@ struct MenuReq {
 #define MAX_ITEMS (PAGE_ROWS + 8)   // + device rows (Now playing, Browse, More, Previous)
 #define MAX_DEPTH 8
 
-// Worker -> UI hand-off. The worker fills `pending`, the UI copies it out under the lock.
+// Worker -> UI hand-off. The worker builds a list in `work` (its own, no lock: a fetch can take seconds),
+// then publishes it into `pending` under the lock, which is only ever held for a copy. The UI task only
+// try-locks: it is fed by a 5 s watchdog and must never wait on the worker.
+static MenuItem* work = NULL;
+static int workCount = 0;
+static char workTitle[48];
+static char workStatus[64];
 static MenuItem* pending = NULL;
 static MenuItem* shown = NULL;
 static int pendingCount = 0, shownCount = 0;
@@ -60,8 +66,8 @@ static const uint32_t ACCENT = 0x2bddce;   // the player's teal
 // ---------------------------------------------------------------- worker
 
 static void addItem(char k, const char* t, const char* id = "", const char* a = "", const char* s = "") {
-    if (pendingCount >= MAX_ITEMS) return;
-    MenuItem& it = pending[pendingCount++];
+    if (workCount >= MAX_ITEMS) return;
+    MenuItem& it = work[workCount++];
     it.k = k;
     snprintf(it.t, sizeof(it.t), "%s", t ? t : "");
     snprintf(it.id, sizeof(it.id), "%s", id ? id : "");
@@ -69,7 +75,7 @@ static void addItem(char k, const char* t, const char* id = "", const char* a = 
     snprintf(it.s, sizeof(it.s), "%s", s ? s : "");
 }
 
-// The sidecar's {"title","items":[{"k","t","id","a","s","author"}],"more"} into pending rows.
+// The sidecar's {"title","items":[{"k","t","id","a","s","author"}],"more"} into work rows.
 static bool fetchList(const String& path, const MenuReq& r) {
     String body = Sidecar_Get(path.c_str());
     if (!body.length()) return false;
@@ -82,30 +88,43 @@ static bool fetchList(const String& path, const MenuReq& r) {
         addItem(k[0], it["t"] | "", it["id"] | "", it["author"] | (it["a"] | ""), it["s"] | "");
     }
     if (doc["more"] | false) addItem('M', "More  " LV_SYMBOL_DOWN);
-    if (!r.title[0]) snprintf(pendingTitle, sizeof(pendingTitle), "%s", doc["title"] | "");
+    if (!r.title[0]) snprintf(workTitle, sizeof(workTitle), "%s", doc["title"] | "");
     return true;
 }
 
-static void run(const MenuReq& r) {
-    xSemaphoreTake(lock, portMAX_DELAY);
-    pendingCount = 0;
-    pendingOpened = false;
+static void publish(const MenuReq& r, bool opened) {
+    xSemaphoreTake(lock, portMAX_DELAY);   // the UI holds it only for a copy, never across anything slow
+    memcpy(pending, work, sizeof(MenuItem) * workCount);
+    pendingCount = workCount;
+    snprintf(pendingTitle, sizeof(pendingTitle), "%s", workTitle);
+    snprintf(pendingStatus, sizeof(pendingStatus), "%s", workStatus);
+    pendingOpened = opened;
     pendingWasOpen = (r.kind == R_OPEN);
-    pendingStatus[0] = 0;
-    snprintf(pendingTitle, sizeof(pendingTitle), "%s", r.title);
+    pendingGen = r.gen;
+    pendingReady = true;
+    xSemaphoreGive(lock);
+}
+
+static void run(const MenuReq& r) {
+    workCount = 0;
+    workStatus[0] = 0;
+    snprintf(workTitle, sizeof(workTitle), "%s", r.title);
+    bool opened = false;
 
     if (r.kind == R_OPEN) {
-        xSemaphoreGive(lock);   // OpenBook can take seconds; the UI keeps showing the list meanwhile
-        bool ok = AudioPlayer_OpenBook(r.book);
-        xSemaphoreTake(lock, portMAX_DELAY);
-        pendingOpened = ok;
-        if (!ok) snprintf(pendingStatus, sizeof(pendingStatus), "Could not open that book");
+        opened = AudioPlayer_OpenBook(r.book);
+        if (!opened) snprintf(workStatus, sizeof(workStatus), "Could not open that book");
     } else if (r.kind == R_CARD) {
         Book* books = (Book*)ps_malloc(sizeof(Book) * PAGE_ROWS);
         int n = books ? AudioPlayer_CardBooks(books, PAGE_ROWS) : 0;
         for (int i = 0; i < n; i++) addItem('b', books[i].title, books[i].id, books[i].author);
         free(books);
-        if (!n) snprintf(pendingStatus, sizeof(pendingStatus), "Nothing on the card yet");
+        if (n < 0) {
+            snprintf(workStatus, sizeof(workStatus), "Card busy downloading");
+            addItem('R', LV_SYMBOL_REFRESH "  Retry");
+        } else if (!n) {
+            snprintf(workStatus, sizeof(workStatus), "Nothing on the card yet");
+        }
     } else {
         String path;
         String page = "offset=" + String(r.offset) + "&limit=" + String(PAGE_ROWS);
@@ -123,8 +142,8 @@ static void run(const MenuReq& r) {
         }
         bool ok = WiFi_IsConnected() && fetchList(path, r);
         if (!ok) {
-            snprintf(pendingStatus, sizeof(pendingStatus), WiFi_IsConnected() ? "Sidecar not reachable"
-                                                                              : "Waiting for Wi-Fi");
+            snprintf(workStatus, sizeof(workStatus), WiFi_IsConnected() ? "Sidecar not reachable"
+                                                                        : "Waiting for Wi-Fi");
             addItem('R', LV_SYMBOL_REFRESH "  Retry");
         }
         if (r.kind == R_HOME) {
@@ -133,9 +152,7 @@ static void run(const MenuReq& r) {
             addItem('C', LV_SYMBOL_SD_CARD "  On this card");
         }
     }
-    pendingGen = r.gen;
-    pendingReady = true;
-    xSemaphoreGive(lock);
+    publish(r, opened);
 }
 
 static void Menu_Task(void* parameter) {
@@ -241,7 +258,7 @@ static void rebuild() {
 
 static void poll(lv_timer_t* t) {
     if (!pendingReady) return;
-    xSemaphoreTake(lock, portMAX_DELAY);
+    if (xSemaphoreTake(lock, 0) != pdTRUE) return;   // the worker is mid-copy: next tick (100 ms)
     pendingReady = false;
     bool current = (pendingGen == gen);   // an older answer: the user has already asked for something else
     bool wasOpen = pendingWasOpen;
@@ -262,6 +279,7 @@ static void poll(lv_timer_t* t) {
 void Menu_Init() {
     lock = xSemaphoreCreateMutex();
     queue = xQueueCreate(1, sizeof(MenuReq));
+    work = (MenuItem*)ps_malloc(sizeof(MenuItem) * MAX_ITEMS);
     pending = (MenuItem*)ps_malloc(sizeof(MenuItem) * MAX_ITEMS);
     shown = (MenuItem*)ps_malloc(sizeof(MenuItem) * MAX_ITEMS);
 

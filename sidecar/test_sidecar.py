@@ -116,9 +116,23 @@ def test_parts():
     assert parts[0]["startMs"] == 0 and parts[-1]["endMs"] == total, "parts cover the whole book"
     assert all(0 < p["endMs"] - p["startMs"] <= sidecar.PART_MS for p in parts)
     assert parts[4]["assetOffsetMs"] == 4 * sidecar.PART_MS and parts[4]["title"] == "1:00:00"
-    real = {"chapters": [{"id": "c", "sequence": 0}], "assets": []}
-    assert sidecar.chapters_of(real) is real["chapters"], "BookOrbit's own chapters are used when it has them"
-    print(f"ok: a book with no chapters is split into {len(parts)} parts")
+    # 6674: a 20 s intro, then one 11 h chapter - BookOrbit's chapters stay, the long one is cut up
+    long_book = {"chapters": [
+        {"id": "c0", "title": "001", "assetId": "aud_one", "sequence": 0, "assetOffsetMs": 0,
+         "startMs": 0, "endMs": 19690},
+        {"id": "c1", "title": "The Land: Alliances", "assetId": "aud_one", "sequence": 1, "assetOffsetMs": 19690,
+         "startMs": 19690, "endMs": 39801000},
+        {"id": "c2", "title": "Afterword", "assetId": "aud_one", "sequence": 2, "assetOffsetMs": 39801000,
+         "startMs": 39801000, "endMs": 39801000 + sidecar.LONG_CHAPTER_MS}]}
+    ch = sidecar.chapters_of(long_book)
+    assert ch[0]["title"] == "001" and ch[-1]["title"] == "Afterword", "short chapters are kept as they are"
+    assert len(ch) == 2 + 45, f"{len(ch)} chapters"
+    assert [c["sequence"] for c in ch] == list(range(len(ch))), "renumbered: the device asks by index"
+    assert all(a["endMs"] == b["startMs"] for a, b in zip(ch, ch[1:])), "parts are contiguous"
+    assert all(c["endMs"] - c["startMs"] <= sidecar.PART_MS for c in ch[1:-1]), "every part fits PART_MS"
+    assert ch[1]["assetOffsetMs"] == 19690 and ch[2]["assetOffsetMs"] == ch[2]["startMs"], "offsets follow"
+    assert ch[1]["title"] == "0:00 The Land: Alliances" and ch[5]["title"].startswith("0:59 "), ch[5]["title"]
+    print(f"ok: a book with no chapters is split into {len(parts)} parts, an 11 h chapter into {len(ch) - 2}")
 
 
 def test_menu():
