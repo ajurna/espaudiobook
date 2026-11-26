@@ -25,6 +25,9 @@ is {"k": kind, "t": label, ...}: "h" header, "b" book (+id, author), "A" author 
   GET  /menu/author?name=               -> that author's series, then books outside a series
   GET  /menu/series?author=&name=       -> the books of one series in reading order
   PUT  /books/{id}/finished             -> marks the book read in BookOrbit; {"marked", "next": book|null}
+  PUT  /books/{id}/read-status          <- {"status": "read"|"unread"} -> {"marked", "of", "ids"}; unread
+                                           moves the position back to the start
+  PUT  /series/read-status?author=&name= <- the same for every book of that series (as /menu/series lists it)
 
 Run: BOOKORBIT_URL=http://127.0.0.1:3000 python3 sidecar.py
 
@@ -254,6 +257,36 @@ def finish_book(book_id, bearer):
     return {"marked": marked, "next": {"id": str(nxt["id"]), "title": ascii_text(nxt["title"]),
                                        "author": ascii_text(nxt["author"]),
                                        "series": ascii_text(nxt["series"] or "")} if nxt else None}
+
+
+READ_STATUSES = ("read", "unread")
+
+
+def set_read(book_id, status, bearer):
+    """read: BookOrbit's finished flag; the position stays. unread: not started - the position goes back to the
+    start as well, or opening the book would resume at its end and finish it again. The position first:
+    BookOrbit moves a book to "reading" on its own when its progress changes."""
+    if status == "unread":
+        st = api(f"audiobooks/{book_id}/playback-state", bearer=bearer) or {}
+        if st.get("positionMs") or st.get("completed"):
+            save_state(book_id, st.get("assetId") or "", 0, bearer)
+    api(f"books/{book_id}/status", "PATCH", {"status": status}, bearer=bearer)
+
+
+def mark_books(ids, status, bearer):
+    done = []
+    for i in ids:
+        try:
+            set_read(i, status, bearer)
+            done.append(str(i))
+        except HTTPError as e:
+            print(f"read status: book {i} -> {status} failed: {e}")
+    # ids: the device resets its own resume point if the book it has loaded was marked unread
+    return {"marked": len(done), "of": len(ids), "ids": done}
+
+
+def series_books(author, name, bearer):
+    return [str(b["id"]) for b in library_index(bearer) if b["author"] == author and b["series"] == name]
 
 
 def author_id(name, bearer):
@@ -871,6 +904,26 @@ async def put_book_state(book_id: str, request: Request, b: str = Depends(bearer
 @app.put("/books/{book_id}/finished")
 def put_book_finished(book_id: str, b: str = Depends(bearer)):
     return finish_book(book_id, b)
+
+
+@app.put("/books/{book_id}/read-status")
+async def put_read_status(book_id: str, request: Request, b: str = Depends(bearer)):
+    status = (await read_body(request)).get("status")
+    if status not in READ_STATUSES:
+        return fail(f"status must be one of {', '.join(READ_STATUSES)}", 400)
+    return mark_books([book_id], status, b)
+
+
+@app.put("/series/read-status")
+async def put_series_read_status(author: str, name: str, request: Request, b: str = Depends(bearer)):
+    # every audiobook the menu lists under this author's series, as /menu/series groups them
+    status = (await read_body(request)).get("status")
+    if status not in READ_STATUSES:
+        return fail(f"status must be one of {', '.join(READ_STATUSES)}", 400)
+    ids = series_books(author, name, b)
+    if not ids:
+        return fail(f"no audiobooks in series {name!r} by {author!r}", 404)
+    return mark_books(ids, status, b)
 
 
 @app.get("/track/{book_id}/{asset_id}")

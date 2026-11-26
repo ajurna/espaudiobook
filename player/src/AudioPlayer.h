@@ -74,6 +74,9 @@ void AudioPlayer_GetDownload(DownloadStatus* out);
 void AudioPlayer_DownloadHeartbeat();
 
 bool AudioPlayer_HasBook();
+// The book was marked unread upstream (its position moved to the start): if it is the one loaded and not
+// playing, play starts from the beginning too, instead of from where it was left and saving that back.
+void AudioPlayer_RestartIfLoaded(const char* bookId);
 // Once, after the last chapter ends and the sidecar has marked the book read: true, with the next book in
 // the series in *next when *hasNext. The play position is back at chapter 1, so play is a re-listen.
 bool AudioPlayer_TakeFinished(Book* next, bool* hasNext);

@@ -467,6 +467,57 @@ def test_http():
     print("ok: routes, token, error shape, content-length on a resumed stream")
 
 
+def test_read_status():
+    # long press > Mark read / Mark unread, for a book or a whole series
+    lib = [{"id": i, "title": t, "authors": [a], "seriesName": ser, "seriesIndex": idx, "files": [{"format": "m4b"}]}
+           for i, t, a, ser, idx in ((1, "One", "Ann", "Saga", "1"), (2, "Two", "Ann", "Saga", "2"),
+                                     (3, "Other", "Bob", "Saga", "1"), (4, "Solo", "Ann", None, None))]
+    states = {"1": {"assetId": "x1", "positionMs": 5000, "completed": False, "revision": 3, "manifestRevision": "r"},
+              "2": None}
+    calls = []
+
+    def fake(path, method="GET", body=None, timeout=30, bearer=""):
+        calls.append((method, path, body))
+        if path == "books/query":
+            return {"items": lib, "total": len(lib)}
+        if path.endswith("/manifest"):
+            return {"revision": "r", "assets": [{"assetId": "x1", "sequence": 0, "durationMs": 60000}],
+                    "chapters": [{"id": "c", "title": "C", "assetId": "x1", "sequence": 0, "assetOffsetMs": 0,
+                                  "startMs": 0, "endMs": 60000}]}
+        if path.endswith("/playback-state") and method == "GET":
+            return states.get(path.split("/")[1])
+        return {"ok": True}
+
+    real_api, sidecar.api = sidecar.api, fake
+    sidecar._INDEX.clear()
+    assert sidecar.mark_books(["1"], "read", "Bearer t") == {"marked": 1, "of": 1, "ids": ["1"]}
+    assert [c for c in calls if c[0] != "GET"] == [("PATCH", "books/1/status", {"status": "read"})],         "read keeps the position"
+
+    calls.clear()
+    sidecar.mark_books(["1"], "unread", "Bearer t")
+    writes = [c for c in calls if c[0] != "GET"]
+    assert writes[0][:2] == ("PUT", "audiobooks/1/playback-state") and writes[0][2]["positionMs"] == 0, writes
+    assert writes[1] == ("PATCH", "books/1/status", {"status": "unread"}), "position first, then the status"
+
+    calls.clear()
+    sidecar.mark_books(["2"], "unread", "Bearer t")
+    assert [c for c in calls if c[0] != "GET"] == [("PATCH", "books/2/status", {"status": "unread"})],         "never played: nothing to move back"
+
+    assert sidecar.series_books("Ann", "Saga", "Bearer t") == ["1", "2"], "the author's series, not Bob's"
+    from fastapi.testclient import TestClient
+    c = TestClient(sidecar.app)
+    h = {"authorization": "Bearer t"}
+    calls.clear()
+    r = c.put("/series/read-status?author=Ann&name=Saga", json={"status": "read"}, headers=h)
+    assert r.json() == {"marked": 2, "of": 2, "ids": ["1", "2"]}, r.text
+    assert sorted(c[1] for c in calls if c[0] == "PATCH") == ["books/1/status", "books/2/status"]
+    assert c.put("/books/1/read-status", json={"status": "finished"}, headers=h).status_code == 400
+    assert c.put("/series/read-status?author=Ann&name=Nope", json={"status": "read"}, headers=h).status_code == 404
+    sidecar.api = real_api
+    sidecar._INDEX.clear()
+    print("ok: mark read / unread for a book and a series (unread moves the position back first)")
+
+
 if __name__ == "__main__":
     main()
     test_forwarding()
@@ -476,5 +527,6 @@ if __name__ == "__main__":
     test_remap()
     test_state()
     test_menu()
+    test_read_status()
     test_clean()
     test_http()

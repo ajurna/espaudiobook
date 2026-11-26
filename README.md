@@ -179,7 +179,9 @@ SLPIN/SLPOUT, which the stock driver lacks).
   Authors, On this card and Settings. Authors → series → books, 30 rows a page. A book opens on the chapter
   holding its saved position.
 - **Long press** a row for its options: favourite on/off (authors, series, books), Download to card (books),
-  Delete from card (anything under On this card, or the whole cache).
+  Mark read / Mark unread (a book, or every book of a series), Delete from card (anything under On this card,
+  or the whole cache). Mark unread also moves the BookOrbit position back to the start, so the book plays from
+  the beginning instead of resuming at its end; Mark read keeps the position.
 - **Player**: the roller lists the chapters; prev/next chapter, play/pause, volume and brightness arcs. The
   top button goes back to the library. At the end of a book BookOrbit marks it read and the Finished screen
   offers the next one in the series.

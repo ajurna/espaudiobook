@@ -9,7 +9,7 @@ name: espaudiobook
 # in through it - turn its access log off for /track.
 services:
   sidecar:
-    image: ajurna/espaudiobook-sidecar:0.1.22
+    image: ajurna/espaudiobook-sidecar:0.1.23
     container_name: espaudiobook-sidecar
     restart: unless-stopped
     init: true

@@ -22,6 +22,7 @@ LV_IMG_DECLARE(icon_star);
 //   T Settings  G Storage  I info (inert)  Z Format SD card (asks)  F format, confirmed  Q cancel (back)
 //   W Favourites  Y favourite on/off (on an options list)
 //   D download the book to the card (on an options list)  O the download in progress (opens its page)
+//   K mark read  B mark unread (on an options list: a book, or every book of a series)
 //   H Settings > Display and power  E dim after (tap cycles)  U screen off after (tap cycles)  J sleep (tap cycles)
 struct MenuItem {
     char k;
@@ -43,6 +44,7 @@ enum ReqKind : uint8_t {
     R_FAVS, R_FAV,
     R_DOWNLOAD,   // start a whole-book download; answered by swapping the options for the progress page
     R_PROGRESS,   // the progress page: no rows, its widgets read the download's state every poll
+    R_MARK_READ, R_MARK_UNREAD,   // the options' book or series; answered by popping back to the list
     R_DISPLAY     // Settings > Display and power; target 'E', 'U' or 'J' first steps that timeout to its next choice
 };
 
@@ -251,12 +253,46 @@ static void optionsPage(const MenuReq& r) {
     if (fk == 'b' && r.book.id[0]) {   // a book on the card too: fills in the chapters it is missing
         addItem('D', LV_SYMBOL_DOWNLOAD "  Download to card");
     }
+    if ((fk == 'b' && r.book.id[0]) || fk == 'S') {
+        addItem('K', LV_SYMBOL_OK "  Mark read");
+        addItem('B', LV_SYMBOL_REFRESH "  Mark unread");
+    }
     if (r.path[0]) {
         bool all = !strcmp(r.path, CACHE_ROOT);
         MenuItem* x = addItem('X', all ? LV_SYMBOL_TRASH "  Delete everything" : LV_SYMBOL_TRASH "  Delete from card");
         if (x) snprintf(x->path, sizeof(x->path), "%s", r.path);
         snprintf(workStatus, sizeof(workStatus), "Deleted chapters download again");
     }
+}
+
+// Mark read / unread through the sidecar: one book, or every book the menu lists under that series. Unread
+// also moves BookOrbit's position back to the start. true when every book was marked.
+static bool markRead(const MenuReq& r) {
+    bool read = r.kind == R_MARK_READ;
+    String path;
+    if (r.target == 'S') {
+        path = "/series/read-status?author=" + Sidecar_UrlEncode(r.book.author) + "&name=" +
+               Sidecar_UrlEncode(r.book.series);
+    } else {
+        path = String("/books/") + r.book.id + "/read-status";
+    }
+    String reply = WiFi_IsConnected() ? Sidecar_Put(path.c_str(), read ? "{\"status\":\"read\"}" : "{\"status\":\"unread\"}")
+                                      : String();
+    JsonDocument d;
+    if (!reply.length() || deserializeJson(d, reply) || !d["of"].is<int>()) {
+        snprintf(workStatus, sizeof(workStatus), WiFi_IsConnected() ? "Sidecar not reachable" : "Waiting for Wi-Fi");
+        return false;
+    }
+    int marked = d["marked"] | 0, of = d["of"] | 0;
+    if (!read) {
+        for (JsonVariant id : d["ids"].as<JsonArray>()) AudioPlayer_RestartIfLoaded(id.as<const char*>());
+    }
+    if (marked < of) {
+        snprintf(workStatus, sizeof(workStatus), "Marked %d of %d - try again", marked, of);
+        return false;
+    }
+    Serial.printf("menu: marked %d %s %s\n", marked, marked == 1 ? "book" : "books", read ? "read" : "unread");
+    return true;
 }
 
 // "On this card", built from the card's index the same way the library builds author -> series -> book.
@@ -335,6 +371,8 @@ static void run(const MenuReq& r) {
         bool had = Fav_Has(f.kind, f.id, f.author, f.series);
         bool now = Fav_Toggle(f);
         if (!had && !now) snprintf(workStatus, sizeof(workStatus), "Favourites full (%d)", MAX_FAVOURITES);
+    } else if (r.kind == R_MARK_READ || r.kind == R_MARK_UNREAD) {
+        opened = markRead(r);   // opened: done, back to the list; otherwise the options stay with the reason
     } else if (r.kind == R_DOWNLOAD) {
         opened = AudioPlayer_DownloadBook(r.book, workStatus, sizeof(workStatus));   // opened: it started
     } else if (r.kind == R_PROGRESS) {
@@ -515,6 +553,13 @@ static void rowCallback(lv_event_t* e) {
             MenuReq r = stack[depth - 1];
             r.kind = R_DOWNLOAD;
             request(r);   // answered by swapping the options for the progress page
+            break;
+        }
+        case 'K':
+        case 'B': {   // the options list on top of the stack holds the book or series
+            MenuReq r = stack[depth - 1];
+            r.kind = it.k == 'K' ? R_MARK_READ : R_MARK_UNREAD;
+            request(r);
             break;
         }
         case 'O': push(make(R_PROGRESS, "Downloading")); break;
@@ -705,7 +750,8 @@ static void poll(lv_timer_t* t) {
     bool current = (pendingGen == gen);   // an older answer: the user has already asked for something else
     ReqKind kind = pendingKind;
     bool opened = pendingOpened;
-    bool hasList = kind != R_OPEN && kind != R_DELETE && kind != R_FORMAT && kind != R_FAV && kind != R_DOWNLOAD;
+    bool hasList = kind != R_OPEN && kind != R_DELETE && kind != R_FORMAT && kind != R_FAV && kind != R_DOWNLOAD &&
+                   kind != R_MARK_READ && kind != R_MARK_UNREAD;
     if (current && hasList) {
         memcpy(shown, pending, sizeof(MenuItem) * pendingCount);
         shownCount = pendingCount;
@@ -719,6 +765,11 @@ static void poll(lv_timer_t* t) {
         if (opened) {   // started: the progress page takes the options' place, back returns to the list
             if (depth > 1 && stack[depth - 1].kind == R_OPTIONS) depth--;
             push(make(R_PROGRESS, "Downloading"));
+        }               // otherwise the options stay up with the reason in the status line
+    } else if (kind == R_MARK_READ || kind == R_MARK_UNREAD) {
+        if (opened) {   // done: back to the list, fetched again (Continue listening changes with it)
+            if (depth > 1 && stack[depth - 1].kind == R_OPTIONS) depth--;
+            requestTop();
         }               // otherwise the options stay up with the reason in the status line
     } else if (opened) {
         if (depth > 1 && stack[depth - 1].kind == R_FINISHED) depth--;   // done with it: back is home again

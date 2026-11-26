@@ -1006,6 +1006,14 @@ bool AudioPlayer_HasBook() {
     return current.id[0] && chapterCount > 0;
 }
 
+void AudioPlayer_RestartIfLoaded(const char* bookId) {
+    if (!bookId || strcmp(current.id, bookId) || isPlaying || playIntent) return;
+    xSemaphoreTake(bookLock, portMAX_DELAY);
+    selectedChapter = 0;
+    resumeSec = 0;
+    xSemaphoreGive(bookLock);
+}
+
 // The book folders in the index, deduplicated: <author>/<series>/<title> of every cached chapter.
 struct CardBookDir {
     char a[NAME_CHARS + 1], s[NAME_CHARS + 1], t[NAME_CHARS + 8];
