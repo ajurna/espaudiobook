@@ -233,6 +233,53 @@ def test_remap():
     print("ok: chapters re-placed by overlap and snapped to file edges (BookOrbit rounds asset durations)")
 
 
+def test_state():
+    # BookOrbit keeps (file, offset into it); the device keeps book time. 1317: one MP3 per part.
+    durs = [20000, 174000, 447000]
+    assets = [{"assetId": f"a{i}", "sequence": i, "durationMs": d} for i, d in enumerate(durs)]
+    starts = [0, 19513, 193567, 640470]
+    m = {"assets": assets, "chapters": [
+        {"id": f"c{i}", "title": f"Part {i + 1}", "assetId": "a0", "sequence": i, "assetOffsetMs": 0,
+         "startMs": starts[i], "endMs": starts[i + 1]} for i in range(3)]}
+    ch = sidecar.chapters_of(m)
+    # 60 s into Part 03 (book time 253567) is 60 s into the a2 file
+    assert sidecar.to_asset_position(ch, assets, 253567) == ("a2", 60000)
+    assert sidecar.to_book_position(ch, "a2", 60000) == 253567, "and back"
+    assert sidecar.to_asset_position(ch, assets, 640469) == ("a2", 446902), "the last ms of Part 03"
+    # a file whose rounded length is shorter than its chapter: clamped under BookOrbit's length (it says 400)
+    short = [{"id": "z0", "title": "Z", "assetId": "z", "assetOffsetMs": 0, "startMs": 0, "endMs": 10500}]
+    assert sidecar.to_asset_position(short, [{"assetId": "z", "durationMs": 10000}], 10400) == ("z", 9999)
+    # an offset past a chapter's span (BookOrbit's player at the file's real end) stays in that chapter
+    assert sidecar.to_book_position(ch, "a0", 19900) == 19512
+    assert sidecar.to_book_position(ch, "nope", 5) is None, "a file the chapters do not know: left alone"
+
+    # one file (an M4B): offsets are book time already, nothing moves
+    one = {"assets": [{"assetId": "x", "sequence": 0, "durationMs": 3600000}], "chapters": [
+        {"id": "c0", "title": "A", "assetId": "x", "sequence": 0, "assetOffsetMs": 0, "startMs": 0, "endMs": 1800000},
+        {"id": "c1", "title": "B", "assetId": "x", "sequence": 1, "assetOffsetMs": 1800000,
+         "startMs": 1800000, "endMs": 3600000}]}
+    och = sidecar.chapters_of(one)
+    assert sidecar.to_asset_position(och, one["assets"], 2000000) == ("x", 2000000)
+    assert sidecar.to_book_position(och, "x", 2000000) == 2000000
+
+    # the routes: GET answers book time, PUT sends BookOrbit the file and the offset
+    put = []
+    def fake(path, method="GET", body=None, timeout=30, bearer=""):
+        if path.endswith("/manifest"):
+            return {**m, "revision": "r1"}
+        if method == "PUT":
+            put.append(body)
+            return {"ok": True}
+        return {"assetId": "a2", "positionMs": 60000, "revision": 5, "manifestRevision": "r1"}
+    real_api, sidecar.api = sidecar.api, fake
+    st = sidecar.book_state("1317", "Bearer t")
+    assert st["positionMs"] == 253567 and st["assetPositionMs"] == 60000, st
+    sidecar.save_state("1317", "a0", 253567, "Bearer t")   # the device's own asset id is only a fallback
+    assert put[-1]["assetId"] == "a2" and put[-1]["positionMs"] == 60000 and put[-1]["baseRevision"] == 5, put[-1]
+    sidecar.api = real_api
+    print("ok: playback state converted between book time and (file, offset)")
+
+
 def test_menu():
     # the device's menus: whole library paged out of books/query, grouped author -> series -> books
     def book(i, title, author, series=None, idx=None, fmt="m4b"):
@@ -346,7 +393,7 @@ def test_http():
 
     def fake(path, method="GET", body=None, timeout=30, bearer=""):
         sent.append((path, bearer))
-        return {"ok": True, "revision": 1, "manifestRevision": "m"}
+        return {"ok": True, "revision": 1, "manifestRevision": "m", "chapters": [], "assets": []}
 
     sidecar.api = fake
     c = TestClient(sidecar.app)
@@ -418,6 +465,7 @@ if __name__ == "__main__":
     test_short_source()
     test_parts()
     test_remap()
+    test_state()
     test_menu()
     test_clean()
     test_http()

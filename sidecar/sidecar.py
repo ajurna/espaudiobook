@@ -7,7 +7,7 @@ lives in this file. The firmware only ever talks to the endpoints below.
   GET  /books                     -> [{id, title, authors}]                    (audiobooks only)
   GET  /books/{id}                -> {id, title, authors, narrators, totalDurationMs, revision,
                                      chapters: [{id, title, assetId, startMs, endMs, durationMs}]}
-  GET  /books/{id}/state          -> {assetId, positionMs, percentage} | null
+  GET  /books/{id}/state          -> {assetId, positionMs, percentage} | null   (positionMs: book time, both ways)
   PUT  /books/{id}/state          <- {"assetId": "...", "positionMs": 1234}
   GET  /state?book={id}           -> same as /books/{id}/state, nothing is stored here
   PUT  /state                     <- {"book": "...", "assetId": "...", "positionMs": 1234}
@@ -387,20 +387,58 @@ def book_detail(book_id, bearer):
                          for c in chapters_of(m)]}
 
 
+# BookOrbit's playback state is a file and an offset into that file (assetId + positionMs; it answers 400
+# "positionMs exceeds the asset duration" otherwise, and reports 1 s into 1317's Part 06 file as 11.17%). The
+# device thinks in book time - chapter.startMs + elapsed - like every chapter list it gets. For one file the two
+# are the same; for a book of many files they are converted here, through the same chapter map the device has.
+
+def to_asset_position(chapters, assets, position_ms):
+    """Book time -> (assetId, offset into that file), or (None, position_ms) for a book with no chapters."""
+    if not chapters:
+        return None, position_ms
+    c = next((c for c in chapters if c["startMs"] <= position_ms < c["endMs"]), chapters[-1])
+    off = (c.get("assetOffsetMs") or 0) + max(0, min(position_ms, c["endMs"]) - c["startMs"])
+    dur = next((a.get("durationMs") for a in assets if a["assetId"] == c["assetId"]), None)
+    if dur:
+        off = min(off, dur - 1)   # BookOrbit checks against its own (rounded) length of the file
+    return c["assetId"], off
+
+
+def to_book_position(chapters, asset_id, offset_ms):
+    """(assetId, offset into that file) -> book time, or None when no chapter is in that file."""
+    mine = [c for c in chapters if c["assetId"] == asset_id]
+    if not mine:
+        return None
+    start = lambda c: c.get("assetOffsetMs") or 0
+    # the chapter of that file the offset falls in; past the last one's span (a rounded end), the last one
+    c = max((c for c in mine if start(c) <= offset_ms), key=start, default=mine[0])
+    return max(c["startMs"], min(c["startMs"] + offset_ms - start(c), c["endMs"] - 1))
+
+
 def book_state(book_id, bearer):
-    return api(f"audiobooks/{book_id}/playback-state", bearer=bearer)
+    """BookOrbit's state with positionMs in book time (its own offset into the file kept as assetPositionMs)."""
+    st = api(f"audiobooks/{book_id}/playback-state", bearer=bearer)
+    if not st or not st.get("assetId"):
+        return st
+    m = api(f"audiobooks/{book_id}/manifest", bearer=bearer)
+    pos = to_book_position(chapters_of(m), st["assetId"], st.get("positionMs") or 0)
+    return {**st, "positionMs": pos, "assetPositionMs": st.get("positionMs")} if pos is not None else st
 
 
 def save_state(book_id, asset_id, position_ms, bearer):
-    # The device only knows where it is; revision/operation fields are BookOrbit's, so fill them here.
-    current = book_state(book_id, bearer) or {}
+    """position_ms is book time (the device's); BookOrbit is sent the file it falls in and the offset into it.
+    The device's own assetId is only the fallback: the position says which file it is in."""
+    m = api(f"audiobooks/{book_id}/manifest", bearer=bearer)
+    asset, offset = to_asset_position(chapters_of(m), m["assets"], position_ms)
+    current = api(f"audiobooks/{book_id}/playback-state", bearer=bearer) or {}
+    # revision/operation fields are BookOrbit's, so fill them here
     return api(f"audiobooks/{book_id}/playback-state", "PUT", {
-        "assetId": asset_id,
-        "positionMs": position_ms,
+        "assetId": asset or asset_id,
+        "positionMs": offset,
         "capturedAt": datetime.now(timezone.utc).isoformat(),
         "operationId": str(uuid.uuid4()),
         "baseRevision": current.get("revision", 0),
-        "manifestRevision": current.get("manifestRevision") or book_detail(book_id, bearer)["revision"],
+        "manifestRevision": current.get("manifestRevision") or m["revision"],
     }, bearer=bearer)
 
 
