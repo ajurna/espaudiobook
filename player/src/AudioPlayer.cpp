@@ -42,7 +42,7 @@ static int cachedCount = 0;
 static int64_t cacheTotal = 0;   // a big card holds more than a 32-bit long counts
 static int64_t cacheCap = 0;     // set from the card at boot, see sizeCache()
 static char bookDir[CACHE_PATH] = "";   // the open book's folder on the card
-static char wantBook[16] = "";
+static Book wantBook = {};
 static char wantDir[CACHE_PATH] = "";
 static int wantChapter = -1;
 static uint32_t wantStart = 0;
@@ -273,41 +273,43 @@ static void cacheEvict() {
     while (cachedCount > 0 && cacheTotal > cacheCap) cacheDropOldest();
 }
 
-static void cacheChapterLocked(const char* dir, const char* bookId, int chapter, uint32_t startMs,
-                               const volatile bool* cancel);
+static bool cacheChapterLocked(const char* dir, const Book& book, int chapter, uint32_t startMs,
+                               const volatile bool* cancel, volatile long* progress);
 
-static void cacheChapter(const char* dir, const char* bookId, int chapter, uint32_t startMs,
-                         const volatile bool* cancel = NULL) {
-    if (!dir[0] || !bookId[0] || chapter < 0 || !cacheCap) return;   // no card, or no PSRAM for the index: stream
+// True when the chapter is on the card afterwards (already there, or downloaded now).
+static bool cacheChapter(const char* dir, const Book& book, int chapter, uint32_t startMs,
+                         const volatile bool* cancel = NULL, volatile long* progress = NULL) {
+    if (!dir[0] || !book.id[0] || chapter < 0 || !cacheCap) return false;   // no card, or no PSRAM for the index: stream
     xSemaphoreTake(cacheLock, portMAX_DELAY);
-    cacheChapterLocked(dir, bookId, chapter, startMs, cancel);
+    bool ok = cacheChapterLocked(dir, book, chapter, startMs, cancel, progress);
     xSemaphoreGive(cacheLock);
+    return ok;
 }
 
-static void cacheChapterLocked(const char* dir, const char* bookId, int chapter, uint32_t startMs,
-                               const volatile bool* cancel) {
+static bool cacheChapterLocked(const char* dir, const Book& book, int chapter, uint32_t startMs,
+                               const volatile bool* cancel, volatile long* progress) {
     char path[CACHE_PATH];
     cardPath(path, dir, startMs);
     if (SD_MMC.exists(path)) {
-        if (cardCopyOk(path)) return;
+        if (cardCopyOk(path)) return true;
         cacheForget(path);
     }
 
     mkdirs(dir);
-    // "On this card" opens a book from this; written once, when the open book's first chapter is cached
+    // "On this card" opens a book from this; written once, with the book's first cached chapter
     String info = bookInfo(dir);
-    if (!strcmp(bookId, current.id) && !SD_MMC.exists(info.c_str())) {
+    if (!SD_MMC.exists(info.c_str())) {
         File f = SD_MMC.open(info.c_str(), FILE_WRITE);
         if (f) {
-            f.printf("%s\n%s\n%s\n%s\n", current.id, current.title, current.author, current.series);
+            f.printf("%s\n%s\n%s\n%s\n", book.id, book.title, book.author, book.series);
             f.close();
         }
     }
 
     char api[128];
-    snprintf(api, sizeof(api), "/track?book=%s&chapter=%d", bookId, chapter);
-    long bytes = Sidecar_Download(api, path, cancel);
-    if (bytes <= 0) return;
+    snprintf(api, sizeof(api), "/track?book=%s&chapter=%d", book.id, chapter);
+    long bytes = Sidecar_Download(api, path, cancel, progress);
+    if (bytes <= 0) return false;
     // A full index must still record the file, or it sits on the card untracked and is never evicted.
     while (cachedCount >= MAX_CACHED) cacheDropOldest();
 
@@ -317,6 +319,7 @@ static void cacheChapterLocked(const char* dir, const char* bookId, int chapter,
     cachedCount++;
     cacheEvict();
     writeCacheIndex();
+    return true;
 }
 
 // A proportional byte offset can land mid-frame, so re-anchor to a sync word, as the sidecar does.
@@ -361,7 +364,7 @@ static bool playChapterOn(int chapter, uint32_t offsetSec) {
     char path[CACHE_PATH];
     cardPath(path, bookDir, chapterStart[chapter]);
     if (SD_IsAvailable()) {
-        cacheChapter(bookDir, current.id, chapter, chapterStart[chapter]);   // blocking: a cold chapter is a source download + transcode
+        cacheChapter(bookDir, current, chapter, chapterStart[chapter]);   // blocking: a cold chapter is a source download + transcode
     }
     if (SD_IsAvailable() && SD_MMC.exists(path)) {
         {   // what the decoder is about to get: size, first bytes, and how long the card takes to hand over 16 KB
@@ -391,7 +394,7 @@ static bool playChapterOn(int chapter, uint32_t offsetSec) {
     isPlaying = true;
     lastStateSave = millis();
     if (chapter + 1 < chapterCount) {   // fill the card with what comes next once nothing is decoding
-        snprintf(wantBook, sizeof(wantBook), "%s", current.id);
+        wantBook = current;
         snprintf(wantDir, sizeof(wantDir), "%s", bookDir);
         wantStart = chapterStart[chapter + 1];
         wantChapter = chapter + 1;
@@ -595,14 +598,66 @@ void AudioPlayer_Task(void *parameter) {
     }
 }
 
-// Fills the card with the next chapter, in the background
+// Whole-book download (AudioPlayer_DownloadBook). The menu's worker fills the tables while no download is
+// active; the cache task reads them only while one is, and copies what it needs before each chapter, so a
+// cancel followed by a new download never changes a table under a chapter in flight (dlGen tells them apart).
+static Book dlBook = {};
+static char dlDir[CACHE_PATH] = "";
+static uint32_t dlStart[MAX_CHAPTERS];
+static uint32_t dlDur[MAX_CHAPTERS];
+static int dlCount = 0;
+static volatile int dlNext = 0;              // the next chapter to fetch
+static volatile bool dlActive = false, dlDone = false, dlFailed = false;
+static volatile uint32_t dlGen = 0;
+static volatile int64_t dlTotalBytes = 0;    // estimated from the durations: CBR, BYTES_PER_MS
+static volatile int64_t dlDoneBytes = 0;     // the chapters finished so far, same estimate
+static volatile long dlChapterBytes = 0;     // received of the chapter in flight
+static char dlMessage[64] = "";
+static int dlTries = 0;
+
+// One chapter of the download, when prefetching has nothing to do and a download would not starve playback.
+static void downloadStep() {
+    uint32_t gen = dlGen;
+    int ch = dlNext;
+    if (ch >= dlCount) return;
+    Book b = dlBook;
+    char dir[CACHE_PATH];
+    snprintf(dir, sizeof(dir), "%s", dlDir);
+    uint32_t start = dlStart[ch], dur = dlDur[ch];
+    prefetchCancel = false;
+    if (!dlActive || gen != dlGen) return;   // cancelled while we copied
+    dlChapterBytes = 0;
+    bool ok = cacheChapter(dir, b, ch, start, &prefetchCancel, &dlChapterBytes);
+    if (!dlActive || gen != dlGen) return;   // cancelled (or replaced) while it ran: nothing to record
+    if (ok) {
+        dlDoneBytes += (int64_t)dur * BYTES_PER_MS;
+        dlChapterBytes = 0;
+        dlTries = 0;
+        dlNext = ch + 1;
+        if (dlNext >= dlCount) {
+            dlActive = false;
+            dlDone = true;
+            Serial.printf("download: %s complete, %d chapters\n", b.title, dlCount);
+        }
+    } else if (prefetchCancel) {
+        // a chapter started playing: it gets the card, this one is fetched again afterwards
+    } else if (++dlTries >= 3) {
+        dlActive = false;
+        dlFailed = true;
+        snprintf(dlMessage, sizeof(dlMessage), WiFi_IsConnected() ? "Chapter %d failed" : "Wi-Fi lost at chapter %d",
+                 ch + 1);
+        Serial.printf("download: %s stopped, chapter %d failed 3 times\n", b.title, ch + 1);
+    }
+}
+
+// Fills the card with the next chapter, in the background, then with any book asked for in full
 void Cache_Task(void *parameter) {
     while (true) {
         // Only while nothing is decoding: a download writing the card starves the decoder's reads, and the
         // audio library gives a local file 2.5 s to produce its header.
         if (wantChapter >= 0 && SD_IsAvailable() && prefetchAllowed()) {
-            char book[16], dir[CACHE_PATH];
-            snprintf(book, sizeof(book), "%s", wantBook);
+            Book book = wantBook;
+            char dir[CACHE_PATH];
             snprintf(dir, sizeof(dir), "%s", wantDir);
             uint32_t start = wantStart;
             int chapter = wantChapter;
@@ -613,9 +668,84 @@ void Cache_Task(void *parameter) {
             } else {
                 cacheChapter(dir, book, chapter, start, &prefetchCancel);
             }
+        } else if (dlActive && SD_IsAvailable() && prefetchAllowed()) {
+            downloadStep();
         }
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        // a download walks straight on (chapters already on the card take no time); prefetch is lazier
+        vTaskDelay(pdMS_TO_TICKS(dlActive ? 50 : 1000));
     }
+}
+
+bool AudioPlayer_DownloadBook(const Book& book, char* err, int errLen) {
+    if (!SD_IsAvailable() || !cacheCap) {
+        snprintf(err, errLen, "No SD card");
+        return false;
+    }
+    if (dlActive) {
+        if (!strcmp(dlBook.id, book.id)) return true;   // already on it: the progress screen shows it
+        snprintf(err, errLen, "Already downloading another book");
+        return false;
+    }
+    char path[64];
+    snprintf(path, sizeof(path), "/books/%s", book.id);
+    String body = WiFi_IsConnected() ? Sidecar_Get(path) : String();
+    JsonDocument doc;
+    if (!body.length() || deserializeJson(doc, body) || doc["chapters"].as<JsonArray>().size() == 0) {
+        snprintf(err, errLen, WiFi_IsConnected() ? "Sidecar not reachable" : "Waiting for Wi-Fi");
+        return false;
+    }
+    int n = 0;
+    int64_t total = 0;
+    for (JsonVariant c : doc["chapters"].as<JsonArray>()) {
+        if (n >= MAX_CHAPTERS) break;
+        dlStart[n] = c["startMs"].as<uint32_t>();
+        dlDur[n] = c["durationMs"].as<uint32_t>();
+        total += (int64_t)dlDur[n] * BYTES_PER_MS;
+        n++;
+    }
+    // the cache is a rolling window: a book bigger than it would evict its own first chapters to fit the last
+    if (total > cacheCap) {
+        snprintf(err, errLen, "Too big for the card cache");
+        return false;
+    }
+    dlBook = book;
+    makeBookDir(dlBook, dlDir);
+    dlCount = n;
+    dlNext = 0;
+    dlTries = 0;
+    dlTotalBytes = total;
+    dlDoneBytes = 0;
+    dlChapterBytes = 0;
+    dlMessage[0] = 0;
+    dlDone = false;
+    dlFailed = false;
+    dlGen = dlGen + 1;
+    dlActive = true;   // last: the cache task reads the tables only once this is set
+    Serial.printf("download: %s, %d chapters, ~%lld MB\n", dlBook.title, n, (long long)(total >> 20));
+    return true;
+}
+
+void AudioPlayer_CancelDownload() {
+    if (!dlActive) return;
+    dlActive = false;
+    prefetchCancel = true;   // the chapter in flight stops and its partial file goes
+    snprintf(dlMessage, sizeof(dlMessage), "Cancelled");
+    Serial.printf("download: %s cancelled at chapter %d\n", dlBook.title, dlNext + 1);
+}
+
+void AudioPlayer_GetDownload(DownloadStatus* out) {
+    memset(out, 0, sizeof(*out));
+    out->active = dlActive;
+    out->done = dlDone;
+    out->failed = dlFailed;
+    snprintf(out->title, sizeof(out->title), "%s", dlBook.title);
+    snprintf(out->message, sizeof(out->message), "%s", dlMessage);
+    out->chaptersDone = dlNext;
+    out->chapters = dlCount;
+    int64_t total = dlTotalBytes;
+    int64_t got = dlDoneBytes + (dlActive ? dlChapterBytes : 0);
+    out->fraction = dlDone ? 1.0f : total > 0 ? (float)((double)got / (double)total) : 0.0f;
+    if (out->fraction > 1.0f) out->fraction = 1.0f;
 }
 
 bool AudioPlayer_OpenBook(const Book& book) {
@@ -755,6 +885,10 @@ int AudioPlayer_CardDelete(const char* folder) {
     bool all = !strcmp(folder, CACHE_ROOT);
     // the open book lives under it: stop first, the decoder may be reading one of those files
     if (all || (!strncmp(bookDir, folder, len) && (bookDir[len] == '/' || !bookDir[len]))) AudioPlayer_Stop();
+    // and a download filling it would only put it back
+    if (dlActive && (all || (!strncmp(dlDir, folder, len) && (dlDir[len] == '/' || !dlDir[len])))) {
+        AudioPlayer_CancelDownload();
+    }
 
     xSemaphoreTake(cacheLock, portMAX_DELAY);   // a download finishes first; this runs on the menu's worker
     int n = 0;
@@ -809,6 +943,7 @@ bool AudioPlayer_CardStats(CardStats* out) {
 
 bool AudioPlayer_FormatCard() {
     AudioPlayer_Stop();
+    AudioPlayer_CancelDownload();
     wantChapter = -1;
     prefetchCancel = true;                       // a running prefetch gives the lock back sooner
     xSemaphoreTake(cacheLock, portMAX_DELAY);    // and nothing new touches the card until the format is done

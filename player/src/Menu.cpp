@@ -20,6 +20,7 @@ LV_IMG_DECLARE(icon_star);
 //   c card author folder  d card series folder  k book on the card  X delete (on an options list)
 //   T Settings  G Storage  I info (inert)  Z Format SD card (asks)  F format, confirmed  Q cancel (back)
 //   W Favourites  Y favourite on/off (on an options list)
+//   D download the book to the card (on an options list)  O the download in progress (opens its page)
 struct MenuItem {
     char k;
     char id[16];
@@ -37,7 +38,9 @@ enum ReqKind : uint8_t {
     R_CARD, R_CARD_AUTHOR, R_CARD_SERIES,          // from the card's index
     R_OPEN, R_FINISHED, R_OPTIONS, R_DELETE,
     R_SETTINGS, R_STORAGE, R_CONFIRM_FORMAT, R_FORMAT,
-    R_FAVS, R_FAV
+    R_FAVS, R_FAV,
+    R_DOWNLOAD,   // start a whole-book download; answered by swapping the options for the progress page
+    R_PROGRESS    // the progress page: no rows, its widgets read the download's state every poll
 };
 
 struct MenuReq {
@@ -87,6 +90,13 @@ static lv_obj_t* statusLabel = NULL;
 static lv_style_t rowStyle, rowPressed, headStyle, infoStyle;
 static lv_style_t iconRow, favRow, iconStyle, starStyle;   // icon rows: room on the left, and right for a star
 static char lastFormat[64] = "";   // the worker's last format result, shown once on the Storage page
+// The download progress page: built once, shown in place of the list while R_PROGRESS is on top
+static lv_obj_t* progressBox = NULL;
+static lv_obj_t* progressArc = NULL;
+static lv_obj_t* progressPct = NULL;
+static lv_obj_t* progressTitle = NULL;
+static lv_obj_t* progressDetail = NULL;
+static lv_obj_t* progressButton = NULL;
 
 static const uint32_t ACCENT = 0x2bddce;   // the player's teal
 
@@ -235,6 +245,9 @@ static void optionsPage(const MenuReq& r) {
         bool has = Fav_Has(fk, r.book.id, r.book.author, r.book.series);
         addItem('Y', has ? "Remove from favourites" : "Add to favourites");
     }
+    if (fk == 'b' && r.book.id[0]) {   // a book on the card too: fills in the chapters it is missing
+        addItem('D', LV_SYMBOL_DOWNLOAD "  Download to card");
+    }
     if (r.path[0]) {
         bool all = !strcmp(r.path, CACHE_ROOT);
         MenuItem* x = addItem('X', all ? LV_SYMBOL_TRASH "  Delete everything" : LV_SYMBOL_TRASH "  Delete from card");
@@ -319,6 +332,10 @@ static void run(const MenuReq& r) {
         bool had = Fav_Has(f.kind, f.id, f.author, f.series);
         bool now = Fav_Toggle(f);
         if (!had && !now) snprintf(workStatus, sizeof(workStatus), "Favourites full (%d)", MAX_FAVOURITES);
+    } else if (r.kind == R_DOWNLOAD) {
+        opened = AudioPlayer_DownloadBook(r.book, workStatus, sizeof(workStatus));   // opened: it started
+    } else if (r.kind == R_PROGRESS) {
+        // nothing to fetch: the page draws itself from AudioPlayer_GetDownload
     } else if (r.kind == R_DELETE) {
         int n = AudioPlayer_CardDelete(r.path);
         snprintf(workStatus, sizeof(workStatus), "Deleted %d chapters", n);
@@ -351,6 +368,13 @@ static void run(const MenuReq& r) {
             char now[80];
             snprintf(now, sizeof(now), LV_SYMBOL_PLAY "  %s", AudioPlayer_GetCurrentName());
             addItem('P', now);
+        }
+        DownloadStatus dl;
+        AudioPlayer_GetDownload(&dl);
+        if (r.kind == R_HOME && dl.active) {
+            char row[80];
+            snprintf(row, sizeof(row), LV_SYMBOL_DOWNLOAD "  %s", dl.title);
+            addItem('O', row);
         }
         bool ok = WiFi_IsConnected() && fetchList(path, r);
         if (!ok) {
@@ -393,7 +417,8 @@ static void Menu_Task(void* parameter) {
 static void request(MenuReq r) {
     r.gen = ++gen;
     lv_label_set_text(statusLabel, r.kind == R_OPEN ? "Opening..." : r.kind == R_DELETE ? "Deleting..."
-                                   : r.kind == R_FORMAT ? "Formatting, up to a minute..." : "Loading...");
+                                   : r.kind == R_FORMAT ? "Formatting, up to a minute..."
+                                   : r.kind == R_DOWNLOAD ? "Starting download..." : "Loading...");
     xQueueOverwrite(queue, &r);
 }
 
@@ -462,6 +487,13 @@ static void rowCallback(lv_event_t* e) {
             request(r);   // answered by popping the options and refreshing the list under them
             break;
         }
+        case 'D': {   // the options list on top of the stack holds the book
+            MenuReq r = stack[depth - 1];
+            r.kind = R_DOWNLOAD;
+            request(r);   // answered by swapping the options for the progress page
+            break;
+        }
+        case 'O': push(make(R_PROGRESS, "Downloading")); break;
         case 'W': push(make(R_FAVS, "Favourites")); break;
         case 'Y': {   // the options list on top of the stack holds what to toggle
             MenuReq r = stack[depth - 1];
@@ -534,7 +566,50 @@ static const lv_img_dsc_t* iconFor(char k) {
     }
 }
 
+// The progress page, from the download's state: called every poll while it is showing.
+static void updateProgress() {
+    DownloadStatus st;
+    AudioPlayer_GetDownload(&st);
+    int permille = (int)(st.fraction * 1000.0f + 0.5f);
+    lv_arc_set_value(progressArc, permille);
+    lv_label_set_text_fmt(progressPct, "%d%%", permille / 10);
+    lv_label_set_text(progressTitle, st.title);
+    if (st.active) {
+        int on = st.chaptersDone + 1 > st.chapters ? st.chapters : st.chaptersDone + 1;
+        lv_label_set_text_fmt(progressDetail, "Chapter %d of %d", on, st.chapters);
+        lv_label_set_text(progressButton, LV_SYMBOL_CLOSE "  Cancel");
+    } else if (st.done) {
+        lv_label_set_text_fmt(progressDetail, "All %d chapters on the card", st.chapters);
+        lv_label_set_text(progressButton, LV_SYMBOL_OK "  Done");
+    } else {
+        lv_label_set_text_fmt(progressDetail, "%s - %d of %d on the card", st.message[0] ? st.message : "Stopped",
+                              st.chaptersDone, st.chapters);
+        lv_label_set_text(progressButton, LV_SYMBOL_LEFT "  Back");
+    }
+}
+
+static bool progressShowing() {
+    return depth > 0 && stack[depth - 1].kind == R_PROGRESS;
+}
+
+// Cancel while it runs, otherwise Done / Back. Either way back to the list the download was started from.
+static void progressButtonCallback(lv_event_t* e) {
+    DownloadStatus st;
+    AudioPlayer_GetDownload(&st);
+    if (st.active) AudioPlayer_CancelDownload();
+    goBack();
+}
+
 static void rebuild() {
+    bool progress = progressShowing();
+    if (progress) {
+        lv_obj_add_flag(list, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(progressBox, LV_OBJ_FLAG_HIDDEN);
+        updateProgress();
+    } else {
+        lv_obj_add_flag(progressBox, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(list, LV_OBJ_FLAG_HIDDEN);
+    }
     lv_obj_clean(list);
     for (int i = 0; i < shownCount; i++) {
         lv_obj_t* row = lv_label_create(list);
@@ -579,13 +654,14 @@ static void rebuild() {
 }
 
 static void poll(lv_timer_t* t) {
+    if (progressShowing() && !lv_obj_has_flag(progressBox, LV_OBJ_FLAG_HIDDEN)) updateProgress();
     if (!pendingReady) return;
     if (xSemaphoreTake(lock, 0) != pdTRUE) return;   // the worker is mid-copy: next tick (100 ms)
     pendingReady = false;
     bool current = (pendingGen == gen);   // an older answer: the user has already asked for something else
     ReqKind kind = pendingKind;
     bool opened = pendingOpened;
-    bool hasList = kind != R_OPEN && kind != R_DELETE && kind != R_FORMAT && kind != R_FAV;
+    bool hasList = kind != R_OPEN && kind != R_DELETE && kind != R_FORMAT && kind != R_FAV && kind != R_DOWNLOAD;
     if (current && hasList) {
         memcpy(shown, pending, sizeof(MenuItem) * pendingCount);
         shownCount = pendingCount;
@@ -595,7 +671,12 @@ static void poll(lv_timer_t* t) {
     xSemaphoreGive(lock);
 
     if (!current) return;
-    if (opened) {
+    if (kind == R_DOWNLOAD) {
+        if (opened) {   // started: the progress page takes the options' place, back returns to the list
+            if (depth > 1 && stack[depth - 1].kind == R_OPTIONS) depth--;
+            push(make(R_PROGRESS, "Downloading"));
+        }               // otherwise the options stay up with the reason in the status line
+    } else if (opened) {
         if (depth > 1 && stack[depth - 1].kind == R_FINISHED) depth--;   // done with it: back is home again
         UIController_ShowPlayer(true);
     } else if (kind == R_DELETE || kind == R_FAV) {
@@ -687,6 +768,65 @@ void Menu_Init() {
     lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_scroll_dir(list, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_OFF);
+
+    // Download progress: a ring with the percentage in it, the book, chapter N of M, and Cancel / Done. Same
+    // box as the list, which it replaces; the button sits at y 262..300, where the circle is ~270 px wide.
+    progressBox = lv_obj_create(screen);
+    lv_obj_set_pos(progressBox, 45, 64);
+    lv_obj_set_size(progressBox, 270, 238);
+    lv_obj_set_style_bg_opa(progressBox, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(progressBox, 0, 0);
+    lv_obj_set_style_pad_all(progressBox, 0, 0);
+    lv_obj_clear_flag(progressBox, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(progressBox, LV_OBJ_FLAG_HIDDEN);
+
+    progressArc = lv_arc_create(progressBox);
+    lv_obj_set_size(progressArc, 136, 136);
+    lv_obj_align(progressArc, LV_ALIGN_TOP_MID, 0, 2);
+    lv_arc_set_rotation(progressArc, 270);
+    lv_arc_set_bg_angles(progressArc, 0, 360);
+    lv_arc_set_range(progressArc, 0, 1000);
+    lv_arc_set_value(progressArc, 0);
+    lv_obj_remove_style(progressArc, NULL, LV_PART_KNOB);
+    lv_obj_clear_flag(progressArc, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_arc_width(progressArc, 10, LV_PART_MAIN);
+    lv_obj_set_style_arc_color(progressArc, lv_color_hex(0x303030), LV_PART_MAIN);
+    lv_obj_set_style_arc_width(progressArc, 10, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(progressArc, lv_color_hex(ACCENT), LV_PART_INDICATOR);
+
+    progressPct = lv_label_create(progressBox);
+    lv_label_set_text(progressPct, "0%");
+    lv_obj_set_style_text_font(progressPct, &lv_font_montserrat_18, 0);
+    lv_obj_set_style_text_color(progressPct, lv_color_white(), 0);
+    lv_obj_align_to(progressPct, progressArc, LV_ALIGN_CENTER, 0, 0);
+
+    progressTitle = lv_label_create(progressBox);
+    lv_label_set_text(progressTitle, "");
+    lv_label_set_long_mode(progressTitle, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(progressTitle, 250);
+    lv_obj_set_style_text_align(progressTitle, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(progressTitle, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(progressTitle, lv_color_white(), 0);
+    lv_obj_align(progressTitle, LV_ALIGN_TOP_MID, 0, 146);
+
+    progressDetail = lv_label_create(progressBox);
+    lv_label_set_text(progressDetail, "");
+    lv_label_set_long_mode(progressDetail, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(progressDetail, 250);
+    lv_obj_set_style_text_align(progressDetail, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(progressDetail, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(progressDetail, lv_color_hex(0x9a9a9a), 0);
+    lv_obj_align(progressDetail, LV_ALIGN_TOP_MID, 0, 170);
+
+    progressButton = lv_label_create(progressBox);
+    lv_label_set_text(progressButton, LV_SYMBOL_CLOSE "  Cancel");
+    lv_obj_add_style(progressButton, &rowStyle, 0);
+    lv_obj_add_style(progressButton, &rowPressed, LV_STATE_PRESSED);
+    lv_obj_set_size(progressButton, 160, 38);
+    lv_obj_set_style_text_align(progressButton, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(progressButton, LV_ALIGN_TOP_MID, 0, 198);
+    lv_obj_add_flag(progressButton, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(progressButton, progressButtonCallback, LV_EVENT_SHORT_CLICKED, NULL);
 
     statusLabel = lv_label_create(screen);
     lv_label_set_text(statusLabel, "");

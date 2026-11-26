@@ -47,6 +47,22 @@ bool AudioPlayer_CardStats(CardStats* out);   // false while a download holds th
 // Erases and repartitions the whole card (SD_Format), then starts an empty cache sized to it. Stops
 // playback and waits out a running download first. Blocks for as long as the format takes.
 bool AudioPlayer_FormatCard();
+// Whole-book download to the card. The menu's worker asks (it fetches the chapter list, so it blocks on
+// HTTP); the cache task then fetches chapter after chapter, skipping what is already there and stepping
+// aside while a chapter starts playing. One book at a time. False, with why in err, when it cannot start.
+bool AudioPlayer_DownloadBook(const Book& book, char* err, int errLen);
+void AudioPlayer_CancelDownload();   // safe from the UI task: it only raises flags
+struct DownloadStatus {
+    bool active;          // chapters still to fetch
+    bool done;            // the last download finished: the whole book is on the card
+    bool failed;          // the last download stopped on an error (message says which)
+    char title[64];
+    char message[64];
+    int chaptersDone, chapters;
+    float fraction;       // 0..1, by bytes (the sidecar's CBR makes a chapter's size known up front)
+};
+void AudioPlayer_GetDownload(DownloadStatus* out);
+
 bool AudioPlayer_HasBook();
 // Once, after the last chapter ends and the sidecar has marked the book read: true, with the next book in
 // the series in *next when *hasNext. The play position is back at chapter 1, so play is a re-listen.

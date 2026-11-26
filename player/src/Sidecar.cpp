@@ -49,7 +49,7 @@ String Sidecar_Put(const char* path, const char* body) {
 }
 
 // Save a whole chapter to the card. Returns the bytes written, 0 on failure.
-long Sidecar_Download(const char* path, const char* saveTo, const volatile bool* cancel) {
+long Sidecar_Download(const char* path, const char* saveTo, const volatile bool* cancel, volatile long* progress) {
     if (!WiFi_IsConnected() || !token.length() || !SD_IsAvailable()) return 0;
     File f = SD_MMC.open(saveTo, FILE_WRITE);
     if (!f) {
@@ -102,6 +102,7 @@ long Sidecar_Download(const char* path, const char* saveTo, const volatile bool*
                 break;
             }
             received += r;
+            if (progress) *progress = received;
             if (skip > 0) {
                 skip -= r;
                 continue;
