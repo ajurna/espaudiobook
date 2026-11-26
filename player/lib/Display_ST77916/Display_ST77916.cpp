@@ -244,8 +244,12 @@ int QSPI_Init(void){
     .data6_io_num = -1,                       
     .data7_io_num = -1,                      
     .max_transfer_sz = ESP_PANEL_HOST_SPI_MAX_TRANSFER_SIZE, 
-    .flags = SPICOMMON_BUSFLAG_MASTER,       
-    .intr_flags = 0,                            
+    .flags = SPICOMMON_BUSFLAG_MASTER,
+    // The ISR that finishes queued color transfers goes on core 0, with UI_Task, the bus's only user. Left
+    // to default it lands on core 1 (setup() runs there), and the UI task was seen waiting forever in
+    // spi_device_acquire_bus with every task on both cores idle: a cross-core lost wake-up in the bus lock.
+    .isr_cpu_id = ESP_INTR_CPU_AFFINITY_0,
+    .intr_flags = 0,
   };
   if(spi_bus_initialize(ESP_PANEL_HOST_SPI_ID_DEFAULT, &host_config, SPI_DMA_CH_AUTO) != ESP_OK){
     printf("The SPI initialization failed.\r\n");
@@ -300,7 +304,11 @@ int QSPI_Init(void){
   } else {
     printf("Failed to read register 0x04, error code: %d\n", ret);
   } 
-  // panel_io_spi_del(io_handle);
+  // The 5 MHz probe device has to go before the 80 MHz one is added: left on the bus (same CS), it puts the
+  // SPI bus lock into multi-device arbitration, and the UI task was seen blocked for good in
+  // spi_device_acquire_bus (panel_io_spi_tx_param, during an LVGL flush) until the watchdog rebooted.
+  esp_lcd_panel_io_del(io_handle);
+  io_handle = NULL;
   io_config.pclk_hz = ESP_PANEL_LCD_SPI_CLK_HZ;
   if(esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)ESP_PANEL_HOST_SPI_ID_DEFAULT, &io_config, &io_handle) != ESP_OK){
     printf("Failed to set LCD communication parameters -- SPI\r\n");

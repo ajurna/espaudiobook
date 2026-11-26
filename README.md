@@ -147,7 +147,7 @@ Pins (V2): I2S MCK=2 BCK=48 LRCK=38 DOUT=47, codec at I2C addr `0x18` (SDA 11 / 
 INT GPIO4, LCD/touch reset via the TCA9554 expander (EXIO1/EXIO2). For a V1 board (PCM5101) drop the
 codec init and change the pin defines — everything board-specific is in `src/config.h`.
 
-`firmware/lib/*` are Waveshare's Apache-2.0 example drivers, copied unmodified except `SD_Card` (formats an unreadable card with 32 KB clusters); the app is `src/`
+`firmware/lib/*` are Waveshare's Apache-2.0 example drivers, copied unmodified except `SD_Card` (formats an unreadable card with 32 KB clusters) and `Display_ST77916` (deletes its 5 MHz ID-probe panel device before adding the 80 MHz one, so the LCD is the bus's only SPI device, and puts the SPI ISR on core 0 with the UI task); the app is `src/`
 (`main.cpp` + `SidecarClient` + `AudioPlayer` + `UIController` + `ui.c`). LVGL is not a PlatformIO dep: it is
 the tree the PC sim builds from (`lib_extra_dirs = ../sim`), and `lib/LVGL_Driver/lv_conf.h` is the
 `lv_conf.h` that gets picked up (`LV_OS_NONE`, depth 16). If `sim/lvgl` is not there, use
