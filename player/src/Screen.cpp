@@ -1,6 +1,8 @@
 #include "Screen.h"
 #include "Display_ST77916.h"
 #include "Menu.h"
+#include "AudioPlayer.h"
+#include "Power.h"
 #include <lvgl.h>
 #include <Preferences.h>
 
@@ -8,14 +10,19 @@ enum ScreenState { AWAKE, DIMMED, OFF };
 
 static const int DIM_CHOICES[] = {0, 15, 30, 60, 120};          // seconds; 0 = never
 static const int OFF_CHOICES[] = {0, 60, 120, 300, 600};
+static const int SLEEP_CHOICES[] = {0, 120, 300, 600, 1800};
 #define DEFAULT_DIM 30
 #define DEFAULT_OFF 120
+#define DEFAULT_SLEEP 300
 #define DIM_LEVEL 5          // percent while dimmed (never above the user's own level)
 #define FADE_STEP 3          // percent per tick when fading down; waking is instant
 
 static Preferences prefs;    // same "player" namespace as volume and brightness
 static volatile int dimAfter = DEFAULT_DIM;
 static volatile int offAfter = DEFAULT_OFF;
+static volatile int sleepAfter = DEFAULT_SLEEP;
+static uint32_t busyAt = 0;      // last time something was going on that sleep must not cut off
+static bool sleepStarted = false;
 static int userLevel = 40;
 static int shownLevel = 40;  // what the backlight is at right now
 static ScreenState state = AWAKE;
@@ -74,7 +81,25 @@ static void tick(lv_timer_t* t) {
         setLevel(userLevel);
         return;
     }
+    if (sleepStarted) return;   // the driver task is shutting down
     uint32_t idle = lv_disp_get_inactive_time(NULL);
+
+    // Sleep: nothing playing, no download asked for by hand (the automatic one starts again with play), not
+    // on the download page, and no touch, all for sleepAfter.
+    DownloadStatus dl;
+    AudioPlayer_GetDownload(&dl);
+    if (AudioPlayer_IsPlaying() || (dl.active && !dl.automatic) || Menu_KeepsScreenOn()) busyAt = millis();
+    uint32_t sleepMs = (uint32_t)sleepAfter * 1000;
+    if (sleepAfter && idle >= sleepMs && millis() - busyAt >= sleepMs) {
+        sleepStarted = true;
+        pauseRedraw(true);
+        shownLevel = 0;
+        state = OFF;
+        Power_DisplayOff();
+        Power_RequestSleep();
+        return;
+    }
+
     ScreenState want = AWAKE;
     if (!Menu_KeepsScreenOn()) {
         if (offAfter && idle >= (uint32_t)offAfter * 1000) want = OFF;
@@ -95,6 +120,7 @@ void Screen_Init(int brightness) {
     prefs.begin("player", false);
     dimAfter = prefs.getUShort("dimSec", DEFAULT_DIM);
     offAfter = prefs.getUShort("offSec", DEFAULT_OFF);
+    sleepAfter = prefs.getUShort("sleepSec", DEFAULT_SLEEP);
     userLevel = shownLevel = brightness;
 
     lv_indev_t* indev = lv_indev_get_next(NULL);   // the touch panel, the only input device
@@ -129,6 +155,18 @@ static int nextChoice(const int* choices, int n, int now) {
 
 int Screen_NextDim(int dimSec) {
     return nextChoice(DIM_CHOICES, sizeof(DIM_CHOICES) / sizeof(int), dimSec);
+}
+
+int Screen_SleepAfter() { return sleepAfter; }
+
+void Screen_SetSleepAfter(int sec) {
+    sleepAfter = sec;
+    busyAt = millis();   // a new setting counts from now, not from the last touch
+    if (prefs.getUShort("sleepSec", 0xFFFF) != sec) prefs.putUShort("sleepSec", sec);
+}
+
+int Screen_NextSleep(int sec) {
+    return nextChoice(SLEEP_CHOICES, sizeof(SLEEP_CHOICES) / sizeof(int), sec);
 }
 
 int Screen_NextOff(int offSec) {

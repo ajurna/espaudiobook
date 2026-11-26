@@ -57,6 +57,8 @@ static bool playFailed = false;
 // prefetch download never overlaps the start of a chapter: a play cancels it, and a new one only begins
 // once the decoder is well into a chapter (its 180 KB buffer rides out the writes) or nothing is playing.
 static volatile bool prefetchCancel = false;
+static volatile bool cacheBusy = false;      // the cache task is fetching or writing a chapter
+static volatile bool sleeping = false;       // going to deep sleep: the cache task starts nothing new
 static volatile bool inPlayChapter = false;   // the audio task is starting a chapter
 static volatile bool playIntent = false;      // a play was asked for and not stopped, failed or finished
 static volatile uint32_t chapterStartedAt = 0; // millis() when the playing chapter got going
@@ -788,6 +790,11 @@ void AudioPlayer_DownloadHeartbeat() {
 // Fills the card with the next chapter, in the background, then with any book asked for in full
 void Cache_Task(void *parameter) {
     while (true) {
+        if (sleeping) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            continue;
+        }
+        cacheBusy = true;
         // Only while nothing is decoding: a download writing the card starves the decoder's reads, and the
         // audio library gives a local file 2.5 s to produce its header.
         if (wantChapter >= 0 && SD_IsAvailable() && prefetchAllowed()) {
@@ -808,6 +815,7 @@ void Cache_Task(void *parameter) {
         } else if (dlActive && SD_IsAvailable() && prefetchAllowed()) {
             downloadStep();
         }
+        cacheBusy = false;
         // a download walks straight on (chapters already on the card take no time); prefetch, and a download
         // waiting for Wi-Fi, are lazier
         bool walking = dlActive && !(dlAuto && !WiFi_IsConnected());
@@ -938,11 +946,23 @@ void AudioPlayer_CancelDownload() {
     stopDownload("Cancelled");
 }
 
+void AudioPlayer_PrepareSleep() {
+    sleeping = true;
+    AudioPlayer_Stop();
+    wantChapter = -1;
+    stopDownload("stopped for sleep");   // its partial chapter is dropped; playing the book starts it again
+    prefetchCancel = true;
+    uint32_t t = millis();
+    while (cacheBusy && millis() - t < 8000) vTaskDelay(pdMS_TO_TICKS(20));
+    if (cacheBusy) Serial.println("sleep: the card was still busy after 8 s");
+}
+
 void AudioPlayer_GetDownload(DownloadStatus* out) {
     memset(out, 0, sizeof(*out));
     out->active = dlActive;
     out->done = dlDone;
     out->failed = dlFailed;
+    out->automatic = dlAuto;
     snprintf(out->title, sizeof(out->title), "%s", dlBook.title);
     snprintf(out->message, sizeof(out->message), "%s", dlMessage);
     out->chaptersDone = dlNext;

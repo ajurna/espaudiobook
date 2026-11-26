@@ -22,7 +22,7 @@ LV_IMG_DECLARE(icon_star);
 //   T Settings  G Storage  I info (inert)  Z Format SD card (asks)  F format, confirmed  Q cancel (back)
 //   W Favourites  Y favourite on/off (on an options list)
 //   D download the book to the card (on an options list)  O the download in progress (opens its page)
-//   H Settings > Display  E dim after (tap cycles)  U screen off after (tap cycles)
+//   H Settings > Display  E dim after (tap cycles)  U screen off after (tap cycles)  J sleep (tap cycles)
 struct MenuItem {
     char k;
     char id[16];
@@ -43,7 +43,7 @@ enum ReqKind : uint8_t {
     R_FAVS, R_FAV,
     R_DOWNLOAD,   // start a whole-book download; answered by swapping the options for the progress page
     R_PROGRESS,   // the progress page: no rows, its widgets read the download's state every poll
-    R_DISPLAY     // Settings > Display; target 'E' or 'U' first steps that timeout to its next choice
+    R_DISPLAY     // Settings > Display; target 'E', 'U' or 'J' first steps that timeout to its next choice
 };
 
 struct MenuReq {
@@ -349,7 +349,9 @@ static void run(const MenuReq& r) {
         int dim = Screen_DimAfter(), off = Screen_OffAfter();
         if (r.target == 'E') dim = Screen_NextDim(dim);
         if (r.target == 'U') off = Screen_NextOff(off);
-        if (r.target) Screen_SetTimeouts(dim, off);   // NVS: here on the worker, not on the UI task
+        if (r.target == 'E' || r.target == 'U') Screen_SetTimeouts(dim, off);   // NVS: here on the worker
+        int sleepSec = Screen_SleepAfter();
+        if (r.target == 'J') Screen_SetSleepAfter(sleepSec = Screen_NextSleep(sleepSec));
         char line[64], v[16];
         addItem('h', "When untouched");
         Screen_FormatDelay(v, sizeof(v), dim);
@@ -358,6 +360,10 @@ static void run(const MenuReq& r) {
         Screen_FormatDelay(v, sizeof(v), off);
         snprintf(line, sizeof(line), "Screen off after  %s", v);
         addItem('U', line);
+        addItem('h', "When paused and untouched");
+        Screen_FormatDelay(v, sizeof(v), sleepSec);
+        snprintf(line, sizeof(line), "Sleep after  %s", v);
+        addItem('J', line);
         snprintf(workStatus, sizeof(workStatus), "Tap to change. A touch wakes it");
     } else if (r.kind == R_STORAGE) {
         storagePage();
@@ -523,7 +529,8 @@ static void rowCallback(lv_event_t* e) {
         case 'G': push(make(R_STORAGE, "Storage")); break;
         case 'H': push(make(R_DISPLAY, "Display")); break;
         case 'E':
-        case 'U': {   // step one timeout; the page comes back with the new value (not pushed: same page)
+        case 'U':
+        case 'J': {   // step one timeout; the page comes back with the new value (not pushed: same page)
             MenuReq r = stack[depth - 1];
             r.target = it.k;
             request(r);

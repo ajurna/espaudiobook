@@ -45,7 +45,10 @@ save settings: `CACHE_ROOT`, `CACHE_INDEX`, `CACHE_CARD_PERCENT`, `SAVE_EVERY_SE
   long-press options, the download progress page, the Finished screen.
 - `UIController.*` - the player screen from `lib/ui` (EEZ Studio): roller, buttons, arcs, clock, Wi-Fi and
   battery.
-- `Screen.*` - backlight: dim, off, wake on touch (the waking touch is swallowed), redraws paused while dark.
+- `Screen.*` - backlight: dim, off, wake on touch (the waking touch is swallowed), redraws paused while dark;
+  and the sleep timer.
+- `Power.*` - deep sleep: shuts down audio, downloads, codec, amp, backlight, panel, card and Wi-Fi, wakes on a
+  touch (GPIO4); releases the held pins at boot.
 - `Favourites.*` - favourite authors, series and books, in NVS.
 - `WiFiManager.*`, `MenuIcons.c` - Wi-Fi connect/reconnect; the menu's row icons.
 

@@ -54,6 +54,8 @@ bool AudioPlayer_FormatCard();
 // waiting out lost Wi-Fi); a download asked for here takes over from that one.
 bool AudioPlayer_DownloadBook(const Book& book, char* err, int errLen);
 void AudioPlayer_CancelDownload();   // safe from the UI task: it only raises flags
+// Before deep sleep (driver task): stops play, prefetch and any download, and waits for the card to go quiet.
+void AudioPlayer_PrepareSleep();
 struct DownloadStatus {
     bool active;          // chapters still to fetch
     bool done;            // the last download finished: the whole book is on the card
@@ -65,6 +67,7 @@ struct DownloadStatus {
     int inFlight;         // the chapter (0-based) coming in right now, -1 between chapters
     long chapterBytes;    // of it, received so far (0: the sidecar is still preparing it)
     long chapterExpected; // its size, from its length
+    bool automatic;       // started on its own for the book playing, not asked for by hand
 };
 void AudioPlayer_GetDownload(DownloadStatus* out);
 // Driver task: prints the download's state to the serial log now and then (see AudioPlayer.cpp).

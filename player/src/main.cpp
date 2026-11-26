@@ -16,6 +16,7 @@
 #include "ui.h"  // LVGL UI initialization
 #include "UIController.h"
 #include "AudioPlayer.h"
+#include "Power.h"
 
 // Flag to track SD card status
 bool sd_card_available = false;
@@ -54,6 +55,9 @@ void Driver_Loop(void *parameter)
         } else if (quiet < 1000) {
             stallReported = false;
         }
+
+        // The UI task asked for deep sleep (it has already switched the display off). Does not return.
+        if (Power_SleepRequested()) Power_Sleep();
 
         // Regular system tasks
         BAT_Get_Volts();
@@ -135,6 +139,7 @@ void setup()
     delay(50); // Reduced from 100ms
 
     Serial.println("Boot starting...");
+    Power_Init();   // before the amp and backlight pins are driven: deep sleep left them held low
 
     // Configure watchdog timer - increased timeout for boot phase
     esp_task_wdt_config_t wdt_config = {

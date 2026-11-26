@@ -19,4 +19,9 @@ void Screen_SetTimeouts(int dimSec, int offSec);
 // The choices Settings > Display cycles through, and a label for one ("30 s", "2 min", "Never").
 int Screen_NextDim(int dimSec);
 int Screen_NextOff(int offSec);
+// Deep sleep after this long paused (or idle) and untouched; 0 = never. Kept in NVS.
+int Screen_SleepAfter();
+void Screen_SetSleepAfter(int sec);
+int Screen_NextSleep(int sec);
+
 void Screen_FormatDelay(char* out, int n, int sec);

@@ -166,11 +166,12 @@ backlight GPIO5 (PWM), SDMMC CLK=14 CMD=17 D0=16, touch INT GPIO4, battery ADC G
 the TCA9554 expander. Board-specific defines are in `src/config.h`.
 
 Code: `src/` is the app - `main.cpp` (tasks), `AudioPlayer` (chapters, playback, card cache, downloads),
-`Sidecar` (HTTP), `Menu` (library browser), `UIController` (player screen), `Screen` (backlight), `Favourites`
-(NVS), `WiFiManager`. `lib/` holds Waveshare's drivers and the EEZ-generated player screen (`lib/ui`), copied
-unmodified except `SD_Card` (formats an unreadable card with 32 KB clusters) and `Display_ST77916` (deletes its
+`Sidecar` (HTTP), `Menu` (library browser), `UIController` (player screen), `Screen` (backlight, sleep timer),
+`Power` (deep sleep), `Favourites` (NVS), `WiFiManager`. `lib/` holds Waveshare's drivers and the EEZ-generated
+player screen (`lib/ui`), copied unmodified except `SD_Card` (formats an unreadable card with 32 KB clusters) and `Display_ST77916` (deletes its
 5 MHz ID-probe panel device before adding the 80 MHz one, and puts the SPI ISR on core 0 with the UI task - on
-core 1 the UI task could hang for good in `spi_device_acquire_bus`).
+core 1 the UI task could hang for good in `spi_device_acquire_bus`) and `esp_lcd_st77916` (adds panel sleep,
+SLPIN/SLPOUT, which the stock driver lacks).
 
 ### Using it
 
@@ -182,10 +183,15 @@ core 1 the UI task could hang for good in `spi_device_acquire_bus`).
 - **Player**: the roller lists the chapters; prev/next chapter, play/pause, volume and brightness arcs. The
   top button goes back to the library. At the end of a book BookOrbit marks it read and the Finished screen
   offers the next one in the series.
-- **Settings**: Display (dim after / screen off after) and Storage (card and cache use, format the card).
+- **Settings**: Display (dim after / screen off after / sleep after) and Storage (card and cache use, format the card).
 - **Screen**: dims to 5 % after 30 s untouched and switches off after 2 min (both in Settings > Display, kept in
   NVS). A touch wakes it and is not passed on, so it cannot hit a button nobody could see; LVGL stops redrawing
   while it is dark. Playback carries on. The download progress page keeps it on.
+- **Sleep**: after 5 min paused (or idle) and untouched - Settings > Display, Never/2/5/10/30 min - the board
+  goes into deep sleep: play and any automatic download stopped (it starts again with play), codec powered
+  down, amp and backlight held off, panel in sleep-in, card and Wi-Fi off. A touch wakes it (the touch
+  controller's interrupt, GPIO4, is an RTC pin), as a fresh boot into the menu. A download asked for by hand,
+  or its progress page, keeps it awake.
 
 ## 3. Playback and the card
 
