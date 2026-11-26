@@ -46,6 +46,7 @@ static Book wantBook = {};
 static char wantDir[CACHE_PATH] = "";
 static int wantChapter = -1;
 static uint32_t wantStart = 0;
+static uint32_t wantDur = 0;
 static int playRequest = -1;   // the UI task is fed by the watchdog, so it only queues the play: a cold
                                // chapter blocks 20-30 s, which would trip the watchdog and reboot
 static bool playFailed = false;
@@ -233,14 +234,20 @@ static void cacheDropOldest() {
 // A card copy the decoder can start: it opens, it is not tiny, and it starts on an MP3 frame. The download
 // drops any ID3 tag, so a good copy never starts with one; a tagged copy is from before that (the tag
 // parser stalls on an M4B chapter table) and anything else is damaged.
-static bool cardCopyOk(const char* path) {
+// A chapter far smaller than its length says (CBR: BYTES_PER_MS) was cut past the end of the sidecar's source:
+// a few hundred bytes for a three-minute chapter. The decoder times out on it, so it is not a copy.
+static bool tooShort(size_t bytes, uint32_t durMs) {
+    return durMs && bytes < (size_t)durMs * BYTES_PER_MS / 2;
+}
+
+static bool cardCopyOk(const char* path, uint32_t durMs) {
     File f = SD_MMC.open(path);
     if (!f) return false;
     size_t size = f.size();
     uint8_t h[4] = {0};
     int n = f.read(h, sizeof(h));
     f.close();
-    bool ok = size >= 4096 && n == 4 && h[0] == 0xFF && (h[1] & 0xE0) == 0xE0;
+    bool ok = size >= 4096 && !tooShort(size, durMs) && n == 4 && h[0] == 0xFF && (h[1] & 0xE0) == 0xE0;
     if (!ok) Serial.printf("card: bad copy %s (%u bytes, starts %02x %02x %02x %02x), fetching it again\n",
                            path, (unsigned)size, h[0], h[1], h[2], h[3]);
     return ok;
@@ -273,25 +280,26 @@ static void cacheEvict() {
     while (cachedCount > 0 && cacheTotal > cacheCap) cacheDropOldest();
 }
 
-static bool cacheChapterLocked(const char* dir, const Book& book, int chapter, uint32_t startMs,
+static bool cacheChapterLocked(const char* dir, const Book& book, int chapter, uint32_t startMs, uint32_t durMs,
                                const volatile bool* cancel, volatile long* progress);
 
-// True when the chapter is on the card afterwards (already there, or downloaded now).
-static bool cacheChapter(const char* dir, const Book& book, int chapter, uint32_t startMs,
+// True when the chapter is on the card afterwards (already there, or downloaded now). durMs: its length, for
+// telling a real chapter from a stub the sidecar cut past the end of its source.
+static bool cacheChapter(const char* dir, const Book& book, int chapter, uint32_t startMs, uint32_t durMs,
                          const volatile bool* cancel = NULL, volatile long* progress = NULL) {
     if (!dir[0] || !book.id[0] || chapter < 0 || !cacheCap) return false;   // no card, or no PSRAM for the index: stream
     xSemaphoreTake(cacheLock, portMAX_DELAY);
-    bool ok = cacheChapterLocked(dir, book, chapter, startMs, cancel, progress);
+    bool ok = cacheChapterLocked(dir, book, chapter, startMs, durMs, cancel, progress);
     xSemaphoreGive(cacheLock);
     return ok;
 }
 
-static bool cacheChapterLocked(const char* dir, const Book& book, int chapter, uint32_t startMs,
+static bool cacheChapterLocked(const char* dir, const Book& book, int chapter, uint32_t startMs, uint32_t durMs,
                                const volatile bool* cancel, volatile long* progress) {
     char path[CACHE_PATH];
     cardPath(path, dir, startMs);
     if (SD_MMC.exists(path)) {
-        if (cardCopyOk(path)) return true;
+        if (cardCopyOk(path, durMs)) return true;
         cacheForget(path);
     }
 
@@ -310,6 +318,14 @@ static bool cacheChapterLocked(const char* dir, const Book& book, int chapter, u
     snprintf(api, sizeof(api), "/track?book=%s&chapter=%d", book.id, chapter);
     long bytes = Sidecar_Download(api, path, cancel, progress);
     if (bytes <= 0) return false;
+    if (tooShort(bytes, durMs)) {
+        // the sidecar's content-length matched, so the download itself was fine: fetching it again gets the
+        // same stub. Leave it off the card; a fixed sidecar (0.1.19) answers an error instead.
+        SD_MMC.remove(path);
+        Serial.printf("card: %s is %ld bytes for %u s, not a chapter - not kept\n", path, bytes,
+                      (unsigned)(durMs / 1000));
+        return false;
+    }
     // A full index must still record the file, or it sits on the card untracked and is never evicted.
     while (cachedCount >= MAX_CACHED) cacheDropOldest();
 
@@ -364,7 +380,7 @@ static bool playChapterOn(int chapter, uint32_t offsetSec) {
     char path[CACHE_PATH];
     cardPath(path, bookDir, chapterStart[chapter]);
     if (SD_IsAvailable()) {
-        cacheChapter(bookDir, current, chapter, chapterStart[chapter]);   // blocking: a cold chapter is a source download + transcode
+        cacheChapter(bookDir, current, chapter, chapterStart[chapter], chapterDur[chapter]);   // blocking: a cold chapter is a source download + transcode
     }
     if (SD_IsAvailable() && SD_MMC.exists(path)) {
         {   // what the decoder is about to get: size, first bytes, and how long the card takes to hand over 16 KB
@@ -397,6 +413,7 @@ static bool playChapterOn(int chapter, uint32_t offsetSec) {
         wantBook = current;
         snprintf(wantDir, sizeof(wantDir), "%s", bookDir);
         wantStart = chapterStart[chapter + 1];
+        wantDur = chapterDur[chapter + 1];
         wantChapter = chapter + 1;
     }
     return true;
@@ -627,7 +644,7 @@ static void downloadStep() {
     prefetchCancel = false;
     if (!dlActive || gen != dlGen) return;   // cancelled while we copied
     dlChapterBytes = 0;
-    bool ok = cacheChapter(dir, b, ch, start, &prefetchCancel, &dlChapterBytes);
+    bool ok = cacheChapter(dir, b, ch, start, dur, &prefetchCancel, &dlChapterBytes);
     if (!dlActive || gen != dlGen) return;   // cancelled (or replaced) while it ran: nothing to record
     if (ok) {
         dlDoneBytes += (int64_t)dur * BYTES_PER_MS;
@@ -659,14 +676,14 @@ void Cache_Task(void *parameter) {
             Book book = wantBook;
             char dir[CACHE_PATH];
             snprintf(dir, sizeof(dir), "%s", wantDir);
-            uint32_t start = wantStart;
+            uint32_t start = wantStart, dur = wantDur;
             int chapter = wantChapter;
             wantChapter = -1;
             prefetchCancel = false;
             if (!prefetchAllowed()) {   // a play started in between: leave it for later
                 wantChapter = chapter;
             } else {
-                cacheChapter(dir, book, chapter, start, &prefetchCancel);
+                cacheChapter(dir, book, chapter, start, dur, &prefetchCancel);
             }
         } else if (dlActive && SD_IsAvailable() && prefetchAllowed()) {
             downloadStep();

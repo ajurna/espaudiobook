@@ -563,6 +563,29 @@ def chapter_entry(book_id, asset_id, ch_idx, bearer):
     return asset, ch
 
 
+def short_track(path, span_ms):
+    """A chapter file far smaller than its length says (CBR: BYTES_PER_MS). That is a slice cut past the end
+    of its source - ffmpeg seeks beyond the end and writes a header and a frame or two, a few hundred bytes
+    for a three-minute chapter - and the device can do nothing with it."""
+    return span_ms > 0 and os.path.getsize(path) < span_ms * BYTES_PER_MS // 2
+
+
+def fetch_source(book_id, asset_id, src, bearer):
+    """The asset, to a .part first: the source is reused for every chapter of the book, so a download cut
+    short (a timeout, BookOrbit restarting) must not be left under the real name."""
+    os.makedirs(os.path.dirname(src) or ".", exist_ok=True)
+    part = src + ".part"
+    # MP4 needs a seekable input, so the source is a file, not a pipe
+    with open_asset(book_id, asset_id, bearer) as r, open(part, "wb") as f:
+        shutil.copyfileobj(r, f)
+        want = int((getattr(r, "headers", None) or {}).get("content-length") or 0)
+    got = os.path.getsize(part)
+    if want and got != want:
+        os.remove(part)
+        raise RuntimeError(f"source {asset_id} of book {book_id}: {got} of {want} bytes")
+    os.replace(part, src)
+
+
 def ensure_track(book_id, asset_id, ch_idx, bearer):
     """One chapter as a cached CBR MP3. For an M4B the asset is the whole book - the live run pulled
     35 MB for a 2-minute chapter - so the cache is per chapter, sliced from a source that is kept on
@@ -572,28 +595,41 @@ def ensure_track(book_id, asset_id, ch_idx, bearer):
     # named by the slice it holds, not by chapter number: numbers move when chapters are split, and a file
     # named "_1" from before would be served for a different stretch of the book
     span = (ch["endMs"] - ch["startMs"]) if ch else 0
-    dst = cache_path(book_id, asset, f"{(ch or {}).get('assetOffsetMs') or 0}+{span}" if ch else "all")
+    offset = (ch or {}).get("assetOffsetMs") or 0
+    dst = cache_path(book_id, asset, f"{offset}+{span}" if ch else "all")
     if os.path.exists(dst):
         # The device only waits 2.5 s for the first byte, so a hit must not cost a cache walk or a DB write.
         with open(dst, "rb") as f:
             tagged = f.read(3) == b"ID3"
-        if not tagged:
+        if not tagged and not short_track(dst, span):
             return dst
-        # transcoded before tags were stripped: the file name has not changed, so it would be served forever
+        # transcoded before tags were stripped, or cut from a short source: the file name has not changed,
+        # so it would be served forever
         os.remove(dst)
     ext = (asset["format"] or "bin").lower()
     src = f"{stem(book_id, asset)}.{ext}"
-    with lock_for(src):
-        if not os.path.exists(src):
-            os.makedirs(os.path.dirname(src) or ".", exist_ok=True)
-            # MP4 needs a seekable input, so the source is a file, not a pipe
-            with open_asset(book_id, asset_id, bearer) as r, open(src, "wb") as f:
-                shutil.copyfileobj(r, f)
-    with lock_for(dst):
-        transcode(src, dst, (ch or {}).get("assetOffsetMs") or 0, span)
-        evict(dst)
-        add_entry(book_id, asset, ch["sequence"] if ch else 0, dst, bearer)
-        return dst
+    got = 0
+    for attempt in range(2):
+        with lock_for(src):
+            if not os.path.exists(src):
+                fetch_source(book_id, asset_id, src, bearer)
+        with lock_for(dst):
+            transcode(src, dst, offset, span)
+            if not short_track(dst, span):
+                evict(dst)
+                add_entry(book_id, asset, ch["sequence"] if ch else 0, dst, bearer)
+                return dst
+            got = os.path.getsize(dst)
+            os.remove(dst)
+        # the source ends before this chapter does: most likely an old download cut short (sources were
+        # written in place before fetch_source), so fetch it once more
+        print(f"track {book_id}/{asset_id} chapter {ch_idx}: {got} bytes for {span // 1000} s, "
+              f"fetching the source again")
+        with lock_for(src):
+            if os.path.exists(src):
+                os.remove(src)
+    raise RuntimeError(f"chapter {ch_idx} of book {book_id} came out {got} bytes for {span // 1000} s: "
+                       f"its source ends before the chapter does")
 
 
 def find_start(path, from_ms):

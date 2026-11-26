@@ -104,6 +104,60 @@ def test_first_pass():
     print("ok: chapter sliced from the cached source, chapter-sized file")
 
 
+def test_short_source():
+    # A source cut short by an earlier download used to stay under its real name for good, and every chapter
+    # past its end came out a few hundred bytes (seen on the device: 182 B for a 174 s chapter).
+    tmp = tempfile.mkdtemp()
+    sidecar.CACHE_DIR = tmp
+    full = make_fixture(tmp)
+    fetched = []
+
+    class FakeResp:
+        headers = {"content-length": str(os.path.getsize(full))}
+        def __enter__(self):
+            fetched.append(1)
+            self.f = open(full, "rb")
+            return self
+        def __exit__(self, *a):
+            self.f.close()
+            return False
+        def read(self, n=-1): return self.f.read(n)
+
+    asset = {"assetId": "aud_short", "format": "opus", "etag": "y"}
+    sidecar.open_asset = lambda b, a, bearer: FakeResp()
+    sidecar.chapter_entry = lambda b, a, idx, bearer: (asset, {"sequence": idx, "assetId": a,
+                                                                "assetOffsetMs": 3000, "startMs": 3000,
+                                                                "endMs": 5500})
+    real_add, sidecar.add_entry = sidecar.add_entry, lambda *a, **k: None
+    # the truncated source: 1 s of a book whose chapter starts at 3 s
+    src = f"{sidecar.stem('7', asset)}.opus"
+    os.makedirs(os.path.dirname(src), exist_ok=True)
+    subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+                    "-i", "sine=frequency=440:duration=1", "-ac", "2", "-c:a", "libopus", "-y", src], check=True)
+
+    dst = sidecar.ensure_track("7", "aud_short", 1, "Bearer tok1")
+    assert fetched == [1], "a chapter cut past the end of the source fetches the source again"
+    assert not sidecar.short_track(dst, 2500), f"chapter file {os.path.getsize(dst)} B for 2.5 s"
+    assert not os.path.exists(src + ".part"), "no partial source left behind"
+
+    # a short file already in the cache (from before this fix) is not served
+    open(dst, "wb").write(bytes([0xFF, 0xFB]) + bytes(180))
+    dst = sidecar.ensure_track("7", "aud_short", 1, "Bearer tok1")
+    assert not sidecar.short_track(dst, 2500), "a short cache hit is rebuilt"
+
+    # a download that stops early never becomes the source
+    os.remove(src)
+    FakeResp.headers = {"content-length": str(os.path.getsize(full) + 1000)}
+    try:
+        sidecar.fetch_source("7", "aud_short", src, "Bearer tok1")
+        raise AssertionError("a source shorter than its content-length must be refused")
+    except RuntimeError:
+        pass
+    assert not os.path.exists(src) and not os.path.exists(src + ".part"), "nothing kept from a short download"
+    sidecar.add_entry = real_add
+    print("ok: short source fetched again, short cache hit rebuilt, cut-off download refused")
+
+
 def test_parts():
     # BookOrbit has no chapters for some books (1416: one 37 h M4B); the device still needs chapter-sized tracks
     total = 133920000
@@ -317,6 +371,7 @@ if __name__ == "__main__":
     main()
     test_forwarding()
     test_first_pass()
+    test_short_source()
     test_parts()
     test_menu()
     test_clean()
