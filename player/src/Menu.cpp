@@ -553,6 +553,9 @@ static void rowLongCallback(lv_event_t* e) {
             return;
     }
     r.target = it.k;
+    // The options list is drawn while the finger is still down, and LVGL starts a fresh press on whatever row
+    // lands under it - lifting the finger then taps that row. Ignore the pointer until it is lifted.
+    lv_indev_wait_release(lv_indev_get_act());
     push(r);
 }
 
