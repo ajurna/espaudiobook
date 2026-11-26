@@ -19,6 +19,10 @@ extern uint16_t Flash_Size;
 // Initialize SD card - returns ESP_OK on success, ESP_FAIL on failure
 esp_err_t SD_Init();
 
+// Erase and repartition the whole card as one FAT32 partition (32 KB clusters), then mount it again.
+// Destroys everything on the card. The caller stops all card access first.
+esp_err_t SD_Format();
+
 // Check if SD card is available and initialized
 bool SD_IsAvailable();
 

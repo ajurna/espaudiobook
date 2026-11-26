@@ -1,5 +1,6 @@
 // Modified from Waveshare's example driver: an unmountable card is formatted with 32 KB clusters (see
-// formatCard) instead of by SD_MMC.begin(), which always uses 512-byte clusters.
+// formatCard) instead of by SD_MMC.begin(), which always uses 512-byte clusters, and SD_Format() erases and
+// repartitions the whole card on request.
 #include "SD_Card.h"
 #include "esp_task_wdt.h"
 #include "esp_vfs_fat.h"
@@ -26,8 +27,9 @@ void SD_D3_EN(){
 // ~1 GB of FAT to write over the 1-bit bus, minutes of boot. A new SDXC card is exFAT, which this core's
 // FatFs cannot read (FF_FS_EXFAT 0), so it always lands here once. Same slot setup as SD_MMC.begin(),
 // mounted only long enough to format as FAT32 with 32 KB clusters (~16 MB of FAT), then released.
-static bool formatCard() {
-  printf("SD: no FAT filesystem, formatting FAT32 with 32 KB clusters (erases the card)\r\n");
+// The same slot SD_MMC.begin() sets up, mounted through ESP-IDF directly: Arduino keeps the card handle
+// that formatting needs to itself.
+static esp_err_t rawMount(bool formatIfNoFs, sdmmc_card_t** card) {
   sdmmc_host_t host = SDMMC_HOST_DEFAULT();
   host.slot = SDMMC_HOST_SLOT_1;
   host.flags = SDMMC_HOST_FLAG_1BIT;
@@ -40,15 +42,19 @@ static bool formatCard() {
   slot.width = 1;
 
   esp_vfs_fat_sdmmc_mount_config_t cfg = {
-    .format_if_mount_failed = true,   // only formats when there is no FAT filesystem, not on a card error
+    .format_if_mount_failed = formatIfNoFs,   // only formats when there is no FAT filesystem, not on a card error
     .max_files = 1,
     .allocation_unit_size = 32 * 1024,
     .disk_status_check_enable = false,
     .use_one_fat = false
   };
+  return esp_vfs_fat_sdmmc_mount("/sdcard", &host, &slot, &cfg, card);
+}
 
+static bool formatCard() {
+  printf("SD: no FAT filesystem, formatting FAT32 with 32 KB clusters (erases the card)\r\n");
   sdmmc_card_t* card = NULL;
-  esp_err_t ret = esp_vfs_fat_sdmmc_mount("/sdcard", &host, &slot, &cfg, &card);
+  esp_err_t ret = rawMount(true, &card);
   if (ret != ESP_OK) {
     printf("SD: format failed (0x%x)\r\n", ret);
     return false;
@@ -56,6 +62,37 @@ static bool formatCard() {
   esp_vfs_fat_sdcard_unmount("/sdcard", card);
   printf("SD: format done\r\n");
   return true;
+}
+
+// Erases the whole card: one partition over all of it (ESP-IDF's format runs f_fdisk with 100% before
+// f_mkfs), FAT32 with 32 KB clusters. A card that came with a small FAT partition and others the ESP32
+// cannot read (an old Raspberry Pi card: 512 MB boot + Linux) gets its full size back.
+esp_err_t SD_Format() {
+  printf("SD: formatting the whole card\r\n");
+  SD_MMC.end();
+  SDCard_Flag = false;
+
+  sdmmc_card_t* card = NULL;
+  esp_err_t ret = rawMount(true, &card);
+  if (ret == ESP_OK) {
+    esp_vfs_fat_mount_config_t cfg = {
+      .format_if_mount_failed = true,
+      .max_files = 1,
+      .allocation_unit_size = 32 * 1024,
+      .disk_status_check_enable = false,
+      .use_one_fat = false
+    };
+    ret = esp_vfs_fat_sdcard_format_cfg("/sdcard", card, &cfg);
+    esp_vfs_fat_sdcard_unmount("/sdcard", card);
+  }
+  printf("SD: format %s (0x%x)\r\n", ret == ESP_OK ? "done" : "failed", ret);
+
+  // back on SD_MMC either way, so the card is usable again if it can be
+  if (SD_MMC.begin("/sdcard", true, false) && SD_MMC.cardType() != CARD_NONE) {
+    SDCard_Flag = true;
+    printf("SD: %llu MB after format\r\n", SD_MMC.totalBytes() / (1024 * 1024));
+  }
+  return ret;
 }
 
 esp_err_t SD_Init() {

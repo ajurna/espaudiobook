@@ -10,6 +10,7 @@
 //   h header (inert)  b book  A author  S series  N Authors  C On this card  P Now playing
 //   M next page  V previous page  R retry  L Library (back to home)
 //   c card author folder  d card series folder  k book on the card  X delete (on an options list)
+//   T Settings  G Storage  I info (inert)  Z Format SD card (asks)  F format, confirmed  Q cancel (back)
 struct MenuItem {
     char k;
     char id[16];
@@ -24,7 +25,8 @@ struct MenuItem {
 enum ReqKind : uint8_t {
     R_HOME, R_AUTHORS, R_AUTHOR, R_SERIES,          // from the sidecar
     R_CARD, R_CARD_AUTHOR, R_CARD_SERIES,          // from the card's index
-    R_OPEN, R_FINISHED, R_OPTIONS, R_DELETE
+    R_OPEN, R_FINISHED, R_OPTIONS, R_DELETE,
+    R_SETTINGS, R_STORAGE, R_CONFIRM_FORMAT, R_FORMAT
 };
 
 struct MenuReq {
@@ -70,7 +72,8 @@ static lv_obj_t* screen = NULL;
 static lv_obj_t* list = NULL;
 static lv_obj_t* titleLabel = NULL;
 static lv_obj_t* statusLabel = NULL;
-static lv_style_t rowStyle, rowPressed, headStyle;
+static lv_style_t rowStyle, rowPressed, headStyle, infoStyle;
+static char lastFormat[64] = "";   // the worker's last format result, shown once on the Storage page
 
 static const uint32_t ACCENT = 0x2bddce;   // the player's teal
 
@@ -115,6 +118,50 @@ static bool fetchList(const String& path, const MenuReq& r) {
     if (doc["more"] | false) addItem('M', "More  " LV_SYMBOL_DOWN);
     if (!r.title[0]) snprintf(workTitle, sizeof(workTitle), "%s", doc["title"] | "");
     return true;
+}
+
+static void fmtBytes(char* out, size_t n, uint64_t b) {
+    if (b >= (1ULL << 30)) snprintf(out, n, "%.1f GB", b / 1073741824.0);
+    else snprintf(out, n, "%llu MB", (unsigned long long)(b >> 20));
+}
+
+// Settings > Storage: what the card holds and what the cache may use, then Format.
+static void storagePage() {
+    CardStats st;
+    if (!AudioPlayer_CardStats(&st)) {
+        snprintf(workStatus, sizeof(workStatus), "Card busy downloading");
+        addItem('R', LV_SYMBOL_REFRESH "  Retry");
+        return;
+    }
+    if (!st.present) {
+        addItem('I', "No SD card");
+        snprintf(workStatus, sizeof(workStatus), "Chapters stream instead");
+        return;
+    }
+    char line[64], a[24], b[24];
+    addItem('h', "Card");
+    fmtBytes(a, sizeof(a), st.total);
+    snprintf(line, sizeof(line), "Size  %s", a);
+    addItem('I', line);
+    fmtBytes(a, sizeof(a), st.total > st.used ? st.total - st.used : 0);
+    snprintf(line, sizeof(line), "Free  %s", a);
+    addItem('I', line);
+    fmtBytes(a, sizeof(a), st.used > st.cache ? st.used - st.cache : 0);
+    snprintf(line, sizeof(line), "Other files  %s", a);
+    addItem('I', line);
+    addItem('h', "Audio cache");
+    fmtBytes(a, sizeof(a), st.cache);
+    fmtBytes(b, sizeof(b), st.cap);
+    snprintf(line, sizeof(line), "%s of %s", a, b);
+    addItem('I', line);
+    snprintf(line, sizeof(line), "%d chapters, %d books", st.chapters, st.books);
+    addItem('I', line);
+    addItem('h', "Actions");
+    addItem('Z', LV_SYMBOL_WARNING "  Format SD card");
+    if (lastFormat[0]) {
+        snprintf(workStatus, sizeof(workStatus), "%s", lastFormat);
+        lastFormat[0] = 0;
+    }
 }
 
 // "On this card", built from the card's index the same way the library builds author -> series -> book.
@@ -188,6 +235,19 @@ static void run(const MenuReq& r) {
     } else if (r.kind == R_DELETE) {
         int n = AudioPlayer_CardDelete(r.path);
         snprintf(workStatus, sizeof(workStatus), "Deleted %d chapters", n);
+    } else if (r.kind == R_SETTINGS) {
+        addItem('G', LV_SYMBOL_SD_CARD "  Storage");
+    } else if (r.kind == R_STORAGE) {
+        storagePage();
+    } else if (r.kind == R_CONFIRM_FORMAT) {
+        addItem('h', "Erase the whole card?");
+        addItem('I', "Every file and partition goes,");
+        addItem('I', "then one FAT32 partition fills it");
+        addItem('F', LV_SYMBOL_TRASH "  Yes, format the card");
+        addItem('Q', LV_SYMBOL_CLOSE "  Cancel");
+    } else if (r.kind == R_FORMAT) {
+        bool ok = AudioPlayer_FormatCard();
+        snprintf(lastFormat, sizeof(lastFormat), ok ? "Card formatted" : "Format failed - see the serial log");
     } else if (r.kind == R_CARD || r.kind == R_CARD_AUTHOR || r.kind == R_CARD_SERIES) {
         cardList(r);
     } else {
@@ -215,6 +275,7 @@ static void run(const MenuReq& r) {
             addItem('h', "Browse");
             addItem('N', LV_SYMBOL_LIST "  Authors");
             addItem('C', LV_SYMBOL_SD_CARD "  On this card");
+            addItem('T', LV_SYMBOL_SETTINGS "  Settings");
         }
     }
     publish(r, opened);
@@ -242,7 +303,8 @@ static void Menu_Task(void* parameter) {
 
 static void request(MenuReq r) {
     r.gen = ++gen;
-    lv_label_set_text(statusLabel, r.kind == R_OPEN ? "Opening..." : r.kind == R_DELETE ? "Deleting..." : "Loading...");
+    lv_label_set_text(statusLabel, r.kind == R_OPEN ? "Opening..." : r.kind == R_DELETE ? "Deleting..."
+                                   : r.kind == R_FORMAT ? "Formatting, up to a minute..." : "Loading...");
     xQueueOverwrite(queue, &r);
 }
 
@@ -311,6 +373,11 @@ static void rowCallback(lv_event_t* e) {
             request(r);   // answered by popping the options and refreshing the list under them
             break;
         }
+        case 'T': push(make(R_SETTINGS, "Settings")); break;
+        case 'G': push(make(R_STORAGE, "Storage")); break;
+        case 'Z': push(make(R_CONFIRM_FORMAT, "Format SD card")); break;
+        case 'F': request(make(R_FORMAT, "")); break;   // answered by popping back to Storage
+        case 'Q': goBack(); break;
         case 'P': UIController_ShowPlayer(false); break;
         case 'L': depth = 1; requestTop(); break;
         case 'M': stack[depth - 1].offset += PAGE_ROWS; requestTop(); break;
@@ -349,9 +416,11 @@ static void rebuild() {
         lv_obj_t* row = lv_label_create(list);
         lv_label_set_text(row, shown[i].t);
         lv_label_set_long_mode(row, LV_LABEL_LONG_DOT);
-        lv_obj_set_size(row, lv_pct(100), shown[i].k == 'h' ? 30 : 38);
+        lv_obj_set_size(row, lv_pct(100), shown[i].k == 'h' ? 30 : shown[i].k == 'I' ? 26 : 38);
         if (shown[i].k == 'h') {
             lv_obj_add_style(row, &headStyle, 0);
+        } else if (shown[i].k == 'I') {
+            lv_obj_add_style(row, &infoStyle, 0);
         } else {
             lv_obj_add_style(row, &rowStyle, 0);
             lv_obj_add_style(row, &rowPressed, LV_STATE_PRESSED);
@@ -371,7 +440,7 @@ static void poll(lv_timer_t* t) {
     bool current = (pendingGen == gen);   // an older answer: the user has already asked for something else
     ReqKind kind = pendingKind;
     bool opened = pendingOpened;
-    bool hasList = kind != R_OPEN && kind != R_DELETE;
+    bool hasList = kind != R_OPEN && kind != R_DELETE && kind != R_FORMAT;
     if (current && hasList) {
         memcpy(shown, pending, sizeof(MenuItem) * pendingCount);
         shownCount = pendingCount;
@@ -386,6 +455,9 @@ static void poll(lv_timer_t* t) {
         UIController_ShowPlayer(true);
     } else if (kind == R_DELETE) {
         if (depth > 1 && stack[depth - 1].kind == R_OPTIONS) depth--;   // back to the list it was deleted from
+        requestTop();
+    } else if (kind == R_FORMAT) {
+        if (depth > 1 && stack[depth - 1].kind == R_CONFIRM_FORMAT) depth--;   // Storage, with the new numbers
         requestTop();
     } else if (hasList) {
         rebuild();
@@ -411,6 +483,12 @@ void Menu_Init() {
     lv_style_init(&rowPressed);
     lv_style_set_bg_color(&rowPressed, lv_color_hex(ACCENT));
     lv_style_set_text_color(&rowPressed, lv_color_black());
+
+    lv_style_init(&infoStyle);
+    lv_style_set_text_font(&infoStyle, &lv_font_montserrat_14);
+    lv_style_set_text_color(&infoStyle, lv_color_hex(0xd0d0d0));
+    lv_style_set_pad_hor(&infoStyle, 12);
+    lv_style_set_pad_top(&infoStyle, 4);
 
     lv_style_init(&headStyle);
     lv_style_set_text_font(&headStyle, &lv_font_montserrat_14);

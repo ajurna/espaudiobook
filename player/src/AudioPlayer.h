@@ -35,6 +35,18 @@ int AudioPlayer_CardList(const char* author, const char* series, CardEntry* out,
 // Deletes a folder from the card (CACHE_ROOT itself = every cached chapter); stops playback when the open
 // book is inside it. Returns the chapters removed.
 int AudioPlayer_CardDelete(const char* folder);
+
+// Settings > Storage.
+struct CardStats {
+    bool present;
+    uint64_t total, used;      // the whole FAT volume
+    uint64_t cache, cap;       // what the chapter cache holds, and what it may grow to
+    int chapters, books;
+};
+bool AudioPlayer_CardStats(CardStats* out);   // false while a download holds the card
+// Erases and repartitions the whole card (SD_Format), then starts an empty cache sized to it. Stops
+// playback and waits out a running download first. Blocks for as long as the format takes.
+bool AudioPlayer_FormatCard();
 bool AudioPlayer_HasBook();
 // Once, after the last chapter ends and the sidecar has marked the book read: true, with the next book in
 // the series in *next when *hasNext. The play position is back at chapter 1, so play is a re-listen.

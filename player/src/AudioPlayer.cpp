@@ -790,6 +790,41 @@ int AudioPlayer_CardDelete(const char* folder) {
     return n;
 }
 
+bool AudioPlayer_CardStats(CardStats* out) {
+    memset(out, 0, sizeof(*out));
+    if (!SD_IsAvailable()) return true;   // present = false
+    if (!cacheLock || xSemaphoreTake(cacheLock, pdMS_TO_TICKS(3000)) != pdTRUE) return false;
+    out->present = true;
+    out->total = SD_MMC.totalBytes();
+    out->used = SD_MMC.usedBytes();
+    out->cache = cacheTotal;
+    out->cap = cacheCap;
+    out->chapters = cachedCount;
+    CardBookDir* dirs = (CardBookDir*)ps_malloc(sizeof(CardBookDir) * 1000);
+    out->books = dirs ? cardBookDirs(dirs, 1000) : 0;
+    free(dirs);
+    xSemaphoreGive(cacheLock);
+    return true;
+}
+
+bool AudioPlayer_FormatCard() {
+    AudioPlayer_Stop();
+    wantChapter = -1;
+    prefetchCancel = true;                       // a running prefetch gives the lock back sooner
+    xSemaphoreTake(cacheLock, portMAX_DELAY);    // and nothing new touches the card until the format is done
+    bool ok = SD_Format() == ESP_OK;
+    cachedCount = 0;                             // every chapter went with the card
+    cacheTotal = 0;
+    cacheCap = 0;
+    if (SD_IsAvailable() && cachedPath && cachedBytes) {
+        mkdirs(CACHE_ROOT);
+        writeCacheIndex();
+        sizeCache();
+    }
+    xSemaphoreGive(cacheLock);
+    return ok;
+}
+
 // Play the open book at the saved position, or the selected chapter
 bool AudioPlayer_Play() {
     isPlaying = false;
