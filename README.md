@@ -4,74 +4,60 @@ Two parts, one narrow seam between them:
 
 | part | what it is |
 |---|---|
-| `sidecar/` | ~150 lines of Python. The **only** code that knows BookOrbit routes. Proxy + ffmpeg cache. |
-| `firmware/` | Arduino sketch: LVGL 9 UI on the 1.85" round touchscreen, MP3 playback over Wi-Fi or from the TF card, progress back to BookOrbit. |
+| `sidecar/` | Python (FastAPI + ffmpeg). The **only** code that knows BookOrbit routes: a proxy that turns any BookOrbit audiobook into chapter-sized MP3s, plus the library menus the device shows. |
+| `player/` | PlatformIO firmware: LVGL 8 touch UI on the 1.85" round screen, MP3 playback from the TF card or streamed, the whole book cached to the card while you listen, progress saved back to BookOrbit. |
 
-Board: Waveshare **ESP32-S3-Touch-LCD-1.85C V2** (ST77916 360×360, CST816 touch, ES8311 codec + NS4150B amp).
+Board: Waveshare **ESP32-S3-Touch-LCD-1.85C V2** (ST77916 360×360, CST816 touch, ES8311 codec + NS4150B amp),
+with or without the 3.7 V LiPo.
 
 ## 1. Sidecar
 
-Needs `ffmpeg` on PATH plus `fastapi` + `uvicorn` (`uv sync` first).
+Needs `ffmpeg` on PATH (`uv sync` for the Python side). It holds no credential: every request carries the
+device's BookOrbit API key, and the sidecar forwards it.
 
 ```sh
-export BOOKORBIT_URL=http://127.0.0.1:3000
-export BOOKORBIT_USER=you BOOKORBIT_PASSWORD=secret   # or BOOKORBIT_TOKEN for a quick test
-export CACHE_DIR=cache PORT=8090
-python3 sidecar/sidecar.py
-python3 sidecar/test_sidecar.py      # transcode + cache-hit + frame-aligned seek
+export BOOKORBIT_URL=http://127.0.0.1:3000 CACHE_DIR=cache PORT=8090
+python sidecar/sidecar.py
+python sidecar/test_sidecar.py   # transcode, seek, chapter mapping, menus, cache, routes (ffmpeg; uv sync adds the test client)
 ```
 
-There is no test client in this repo any more (removed in 7429066). Against the deployed sidecar the same
-checks are two curls, with the key in your shell — the sidecar has no key of its own, so it only ever acts
-as the credential you send:
+No ffmpeg locally? The image has it; the tests run inside it with the dev dependencies added:
 
 ```sh
-BOOKORBIT_API=bok_…            # export it, do not put it in .env
-export SIDECAR_URL=https://boside.irishpirates.org
+docker build -t espaudiobook-sidecar:test sidecar
+docker run --rm --user root --entrypoint sh espaudiobook-sidecar:test -c "uv sync --frozen -q && python test_sidecar.py"
+```
 
-# The sidecar exposes no /auth/me; ask BookOrbit what the key can do (a key with no permissions cannot
-# read chapter files or write playback state, and a read-only key answers 403 API_KEY_READ_ONLY):
-curl -H "Authorization: Bearer $BOOKORBIT_API" https://books.irishpirates.org/api/v1/auth/me
-curl -H "Authorization: Bearer $BOOKORBIT_API" $SIDECAR_URL/books?size=2
+Against a deployed sidecar, with the key in your shell (never in `.env`):
+
+```sh
+BOOKORBIT_API=bok_…
+SIDECAR_URL=http://192.168.1.10:8090
+curl -H "Authorization: Bearer $BOOKORBIT_API" https://<bookorbit>/api/v1/auth/me   # what the key may do
+curl -H "Authorization: Bearer $BOOKORBIT_API" "$SIDECAR_URL/books/1429"             # chapters as the device sees them
+curl -H "Authorization: Bearer $BOOKORBIT_API" "$SIDECAR_URL/prepare?book=1429&chapter=0"
 curl -X PUT -H "Authorization: Bearer $BOOKORBIT_API" -H "Content-Type: application/json" \
-  -d '{"book":"1429","assetId":"aud_…","positionMs":30000}' $SIDECAR_URL/state
+  -d '{"book":"1429","assetId":"aud_…","positionMs":30000}' "$SIDECAR_URL/state"     # writes playback state
 ```
 
-The second one writes playback state to whatever server you point it at, so pick a book you do not mind
-touching. `GET /auth/me` reports `authenticationMethod: "api_key"` and the permissions the key has.
+`/prepare` transcodes a chapter and answers its size, or the reason it could not (a 500 with `{"error": …}`).
 
-### Screen layout and controls
-
-Same control set in the test client and the firmware: `up`, `go`, `down`, `back`. On a list they move the
-highlighted row and open it; on the player up/down are prev/next chapter and go is play/pause. Rows are
-drawn clipped to the circle at their own height and live above the buttons, so a row can never sit under
-one — rows at y=40..160 (6 per page, chord 212-320 px), buttons 64 px at y=200 (chord 310), 270 (232),
-300 (155). `python testclient/gui.py --nav` walks authors -> book -> chapter -> back without a window.
-
-Deploy (image = python + ffmpeg only):
+### Deploy
 
 ```sh
-cp .env.example .env      # BOOKORBIT_URL, cache cap; no credentials - the device owns its session
-docker compose up -d --build
+cp .env.example .env      # BOOKORBIT_URL, port, cache cap; no credentials - the device brings its own
+docker compose up -d
 ```
 
-Run it inside BookOrbit's compose project so `http://app:3000` resolves, sharing the same `.env`:
+Inside BookOrbit's compose project, so `http://app:3000` resolves:
 
 ```sh
 docker compose -f docker-compose.yml -f /path/to/bookorbit/docker-compose.yml up -d
 ```
 
-Standalone, pointing at an already-running BookOrbit:
-
-```sh
-docker build -t espaudiobook-sidecar sidecar
-mkdir -p data/sidecar
-docker run --rm -p 8090:8090 -e BOOKORBIT_URL=http://127.0.0.1:3000 -e BOOKORBIT_TOKEN=... \
-  -v "$PWD/data/sidecar:/cache" espaudiobook-sidecar
-```
-
-Push to DockerHub. The version lives only in `sidecar/pyproject.toml` (locked with `uv lock`), and
-`/healthz` reports it so you can tell which image is running:
+The image is read-only apart from `/cache` and `/tmp`, runs as uid 1000 (`PUID`/`PGID` if the bind mount is
+owned by someone else), and `/healthz` reports the version. The version lives only in `sidecar/pyproject.toml`
+(locked with `uv lock`); `docker-compose.yml` pins the image to it. To publish:
 
 ```sh
 V=$(python -c "import tomllib;print(tomllib.load(open('sidecar/pyproject.toml','rb'))['project']['version'])")
@@ -81,106 +67,158 @@ docker tag ajurna/espaudiobook-sidecar:$V ajurna/espaudiobook-sidecar:latest
 docker push ajurna/espaudiobook-sidecar:latest
 ```
 
-The ESP32 points at `http://<host>:8090`. Cache lives in `./data/sidecar` (the container is read-only,
-only `/cache` and `/tmp` are writable); delete it anytime, it is rebuildable from BookOrbit. If the
-bind mount is owned by a host uid other than 1000, set `PUID`/`PGID` to it.
+Built on an x86 PC this is a linux/amd64 image; an ARM server needs `docker buildx build --platform …`.
 
-The sqlite index stores only what the cache actually holds — cached files and the book each one
-belongs to. Nothing else is persisted: playback state stays on BookOrbit, so `/state` is a
-pass-through and a book row only exists while that book has cached audio.
+### What it does with a book
 
-Cache is cleaned on its own. Opening a book drops entries no live asset points at — stale etag (the
-file was re-processed by BookOrbit) or an asset/book deleted upstream — and `CACHE_MAX_BYTES`
-evicts oldest-first after each transcode. On the card the same idea in manifest order: the cap is
-`CACHE_CARD_PERCENT` (80) of the card, less if other files already use it, and the earliest cached chapter is
-dropped before a new one goes over it. Chapters on the card are named by where they start in the book
-(`/cache/<bookId>/<startMs>.mp3`).
+Every format BookOrbit serves (M4B/M4A/MP3/OPUS/OGG/FLAC) becomes **44.1 kHz mono 48 kbps CBR MP3** with no
+ID3 tag. 44.1 kHz because the ES8311 only takes 8/16/32/44.1/48 kHz and the firmware runs it at 44.1; CBR
+because it makes a chapter's size and every seek exact (6 bytes/ms); no tag because the audio library's tag
+parser stalls on an M4B chapter table.
 
-### Authentication
+- **Chapters.** BookOrbit's chapters, with three fixes. A chapter over 30 min is cut into equal parts of at
+  most 15 min, titled with their start time. In a book of several files each chapter is placed in the file it
+  overlaps most and snapped to that file's edges: BookOrbit rounds file durations to the second and places
+  chapters with them, which put some at the very end of the previous file (book 1317: 182 bytes for a 174 s
+  chapter). Chapters that start at the end of the book or have no length are dropped (1317 lists its parts
+  twice). A book with no chapters is cut into 15-minute parts.
+- **Cache.** Each source file is downloaded once (to a `.part`, checked against its content-length) and kept;
+  each chapter is transcoded from it and kept as its own file, named by the slice it holds. A chapter is
+  finished before its first byte goes out, so it is served with a content-length the device can verify. A
+  chapter under half its expected size is never served or cached: the source is fetched again once, then the
+  request fails with the reason. Opening a book drops cache entries no live asset points at (re-processed or
+  deleted upstream), and `CACHE_MAX_BYTES` evicts oldest-first. The sqlite index holds only what the cache
+  holds; playback state stays on BookOrbit.
+- **Playback state.** BookOrbit keeps a position as a file and an offset into that file (it answers 400
+  "positionMs exceeds the asset duration" for anything else); the device keeps book time. The sidecar converts
+  through the same chapter map the device gets: a save goes to the file the position falls in, and a read comes
+  back as book time (BookOrbit's own offset as `assetPositionMs`). For a one-file book the two are the same.
 
-The ESP32 owns the credential and the sidecar only forwards it — `sidecar.py` stores nothing, so it can act
-only as the credential it is given. Since BookOrbit 3.8 that credential is an API key (`bok_…`, Settings →
-You → API keys): no login, no refresh token, nothing in NVS. Give the device its own key, set Access to
-**Read and write**, and do not narrow its permissions — a key with no permissions cannot read chapter files
-or write playback state, and a read-only key answers 403 (`API_KEY_READ_ONLY`). Keys expire (30/90/365 days
-or never) and `GET /api/v1/auth/me` says what a key actually can do.
-
-The device sends the key as `Authorization: Bearer` for JSON calls, and as `?token=` for the audio stream,
-because ESP32-audioI2S builds its own request line and can only send Basic auth — BookOrbit ignores a key in
-its own query string, so the sidecar puts it back into a header before forwarding. That is why TLS still
-matters: nginx (or your proxy) terminates it in front of the sidecar, which stays plain http. `?token=` means
-the key appears in nginx's access log unless you turn logging off for `/track`. For that location use
-`proxy_buffering off;` and a long `proxy_read_timeout` (a chapter streams for minutes).
-
-Two things to know: `BOOKORBIT_API_KEY` is compiled into the firmware as plain text (anyone holding the device
-can use the key — revoke it in Settings → You → API keys, which is why per-device keys are worth it), and the
-sidecar cannot tell the device apart from any client holding the key; it holds no key itself, so a request
-with no credential gets 401 and nothing is forwarded.
-
-What the device sees (flat, stable — BookOrbit's own API is not a public integration surface,
-issue #650 was declined, so all BookOrbit coupling stays in `sidecar.py`):
+Routes the device uses (BookOrbit's own API is not a public integration surface - issue #650 was declined -
+so all coupling stays in `sidecar.py`):
 
 ```
-GET  /books                      [{id,title,authors}]          audiobooks only
-GET  /books/{id}                 book + chapters [{assetId,title,startMs,endMs,durationMs}]
-GET  /books/{id}/state           {assetId,positionMs,percentage} | null
-PUT  /books/{id}/state           {"assetId":"...","positionMs":1234}   (sidecar adds revision/op fields)
-GET  /state?book={id}            same as /books/{id}/state, nothing is stored here
-PUT  /state                      {"book":"...","assetId":"...","positionMs":1234}  (same pass-through)
-GET  /track/{bookId}/{assetId}   audio/mpeg, optional ?from_ms=N
+GET  /menu/home|authors|author|series   library pages: {title, items:[{k,t,id,a,s,...}], more}
+GET  /books/{id}                        book + chapters [{assetId,title,startMs,endMs,durationMs}]
+GET  /books/{id}/state                  {assetId,positionMs,...} | null     positionMs in book time
+PUT  /state                             {"book","assetId","positionMs"}   book time; sidecar picks the file
+PUT  /books/{id}/finished               marks it read, answers the next book in the series
+GET  /track?book=&chapter=&from_ms=     audio/mpeg, a whole chapter (or from from_ms, frame-aligned)
+GET  /prepare?book=&chapter=            transcode now, answer {"bytes"} - for streaming without a card
 GET  /healthz
 ```
 
-Every format BookOrbit serves (M4B/M4A/MP3/OPUS/OGG/FLAC) becomes **44.1 kHz mono 48 kbps CBR MP3**.
-24 kHz is not possible: the ES8311 codec accepts only 8/16/32/44.1/48 kHz, and the firmware
-initialises it at 44.1 kHz, so the sidecar outputs 44.1 kHz. CBR is what makes the
-device's seek math exact (6 bytes/ms) and keeps one decoder path on the firmware side.
-M4B/M4A cannot be piped (MP4 needs a seekable input), so those chapters are downloaded in full first.
+(`/books`, `/library`, `/authors`, `/track/{book}/{asset}` and `/books/{id}/state` PUT are there too.)
 
-## 2. Firmware
+### Authentication
 
-Libraries: Arduino ESP32 core 2.x/3.x, **LVGL 9.3**, **ESP32-audioI2S**, **ArduinoJson 7**.
-Set `WIFI_SSID`, `WIFI_PASSWORD`, `SIDECAR_URL` (and the cert) in `src/config.h` (copy `src/config.example.h`; git ignores `config.h` because it holds the Wi-Fi password and the key), then `pio run` and upload.
+The device owns the credential: a BookOrbit API key (`bok_…`, Settings → You → API keys, BookOrbit 3.8+).
+Give the device its own key, Access **Read and write**, permissions not narrowed - a key with none cannot
+read chapter files or write state, and a read-only key answers 403 `API_KEY_READ_ONLY`. Keys expire, and
+`GET /api/v1/auth/me` says what one can do.
 
-Pins (V2): I2S MCK=2 BCK=48 LRCK=38 DOUT=47, codec at I2C addr `0x18` (SDA 11 / SCL 10 from
-`lib/I2C_Driver`), amp enable GPIO15 high, backlight GPIO5, SDMMC CLK=14 CMD=17 D0=16 (4-bit), touch
-INT GPIO4, LCD/touch reset via the TCA9554 expander (EXIO1/EXIO2). For a V1 board (PCM5101) drop the
-codec init and change the pin defines — everything board-specific is in `src/config.h`.
+JSON calls send it as `Authorization: Bearer`. The audio stream sends it as `?token=`, because
+ESP32-audioI2S builds its own request line; the sidecar moves it back into a header (BookOrbit ignores a key
+in its own query string). Things to know:
 
-`firmware/lib/*` are Waveshare's Apache-2.0 example drivers, copied unmodified except `SD_Card` (formats an unreadable card with 32 KB clusters) and `Display_ST77916` (deletes its 5 MHz ID-probe panel device before adding the 80 MHz one, so the LCD is the bus's only SPI device, and puts the SPI ISR on core 0 with the UI task); the app is `src/`
-(`main.cpp` + `SidecarClient` + `AudioPlayer` + `UIController` + `ui.c`). LVGL is not a PlatformIO dep: it is
-the tree the PC sim builds from (`lib_extra_dirs = ../sim`), and `lib/LVGL_Driver/lv_conf.h` is the
-`lv_conf.h` that gets picked up (`LV_OS_NONE`, depth 16). If `sim/lvgl` is not there, use
-`lib_deps = lvgl/lvgl@^9.3`.
+- The player speaks **plain HTTP** to `SIDECAR_HOST:SIDECAR_PORT` - it has no TLS client - so on the LAN the
+  key crosses in the clear. A TLS proxy in front only protects clients that come in through it. For such a
+  proxy, turn access logging off for `/track` (the key is in the URL) and use `proxy_buffering off` with a
+  long `proxy_read_timeout`.
+- `BOOKORBIT_API_KEY` is compiled into the firmware as text: anyone holding the device can use it. Revoke it
+  in BookOrbit if the device goes missing - another reason for a key per device. The player's serial log
+  shows the stream URL with `token=***`.
+- The sidecar cannot tell the device from any other holder of the key, and with no credential it answers 401
+  and forwards nothing.
 
-UI: authors → collections → books → chapters → player, one roller plus four buttons (`up`, `go`, `down`,
-`back`); on the player `up`/`down` are prev/next chapter and `go` is play/pause.
+## 2. Player
 
-## 3. How a track is picked
+PlatformIO, pioarduino platform 55.03.34 (Arduino core 3 on ESP-IDF 5.5). Libraries: **LVGL 8.3**,
+**ESP32-audioI2S 2.0**, Waveshare's `Audio_ES8311` + `es8311`, and **ArduinoJson 7** (the only `lib_deps`).
 
-1. Complete file on the card → `connecttoFS`, then `setAudioPlayPosition` (exact for CBR).
-2. Nothing on the card → the sidecar completes the whole chapter first, then serves it with
-   Content-Length, so the device stores a verifiable copy on the card while it plays. First byte lands
-   a few seconds later (ffmpeg decodes faster than realtime; a chapter is ~1-2 MB at 48 kbps).
-3. The card keeps only what matches that length — a half-received stream is never mistaken for a
-   chapter. Prefetch runs for the next 3 tracks when nothing is decoding (paused or idle), since a
-   download in the main loop would starve the decoder.
-4. Progress is PUT every 15 s while playing: `chapter.startMs + elapsed`.
+The first four are not in this repo. They come from Waveshare's demo package
+[nishad2m8/WS-1.85C](https://github.com/nishad2m8/WS-1.85C), cloned into `WS-1.85C/` at the repo root (git
+ignores it) and linked into `player/lib/` - PlatformIO cannot read a path with the `❗` in `00-❗libraries`:
+
+```powershell
+git clone --depth 1 https://github.com/nishad2m8/WS-1.85C.git WS-1.85C
+$libs = (Get-ChildItem .\WS-1.85C -Directory | Where-Object Name -like '00-*libraries').FullName
+foreach ($n in 'lvgl','ESP32-audioI2S-master','Audio_ES8311','es8311') { New-Item -ItemType Junction -Path ".\player\lib\$n" -Target "$libs\$n" }
+```
+
+LVGL's `lv_conf.h` is the one in that tree (`lvgl/src/lv_conf.h`: 48 KB pool, 16-bit colour). Then copy
+`player/src/config.example.h` to `player/src/config.h` (git ignores it: Wi-Fi password and key) and fill in
+`WIFI_SSID`, `WIFI_PASSWORD`, `SIDECAR_HOST`, `SIDECAR_PORT`, `BOOKORBIT_API_KEY` and `TIMEZONE_POSIX`.
+
+```sh
+cd player
+pio run -e V2 -t upload        # -e V1 is the PCM5101 board
+pio device monitor             # 115200
+```
+
+On Windows PlatformIO lives in `%USERPROFILE%\.platformio\penv\Scripts\pio.exe`, and the upload fails with
+"port is busy" while a serial monitor holds the port. If pioarduino's first run says "Failed to install
+Python dependencies", install them into that penv with its `uv` while `pio` is not running (Windows locks
+`pio.exe` while it runs).
+
+Pins (V2): I2S MCK=2 BCK=48 LRCK=38 DOUT=47, codec at I2C `0x18` (SDA 11 / SCL 10), amp enable GPIO15,
+backlight GPIO5 (PWM), SDMMC CLK=14 CMD=17 D0=16, touch INT GPIO4, battery ADC GPIO8, LCD/touch reset through
+the TCA9554 expander. Board-specific defines are in `src/config.h`.
+
+Code: `src/` is the app - `main.cpp` (tasks), `AudioPlayer` (chapters, playback, card cache, downloads),
+`Sidecar` (HTTP), `Menu` (library browser), `UIController` (player screen), `Screen` (backlight), `Favourites`
+(NVS), `WiFiManager`. `lib/` holds Waveshare's drivers and the EEZ-generated player screen (`lib/ui`), copied
+unmodified except `SD_Card` (formats an unreadable card with 32 KB clusters) and `Display_ST77916` (deletes its
+5 MHz ID-probe panel device before adding the 80 MHz one, and puts the SPI ISR on core 0 with the UI task - on
+core 1 the UI task could hang for good in `spi_device_acquire_bus`).
+
+### Using it
+
+- **Library** (home): Now playing, Continue listening and Up next in series from BookOrbit, then Favourites,
+  Authors, On this card and Settings. Authors → series → books, 30 rows a page. A book opens on the chapter
+  holding its saved position.
+- **Long press** a row for its options: favourite on/off (authors, series, books), Download to card (books),
+  Delete from card (anything under On this card, or the whole cache).
+- **Player**: the roller lists the chapters; prev/next chapter, play/pause, volume and brightness arcs. The
+  top button goes back to the library. At the end of a book BookOrbit marks it read and the Finished screen
+  offers the next one in the series.
+- **Settings**: Display (dim after / screen off after) and Storage (card and cache use, format the card).
+- **Screen**: dims to 5 % after 30 s untouched and switches off after 2 min (both in Settings > Display, kept in
+  NVS). A touch wakes it and is not passed on, so it cannot hit a button nobody could see; LVGL stops redrawing
+  while it is dark. Playback carries on. The download progress page keeps it on.
+
+## 3. Playback and the card
+
+- **Picking a track.** The chapter on the card is played with `connecttoFS`, seeking by bytes (6/ms) and
+  re-anchoring on an MP3 frame. Not on the card: it is downloaded in full first (the sidecar's content-length
+  is checked, and a file under half the chapter's size is not kept), then played from the card. With no card
+  the player asks `/prepare` (the audio library gives a stream only 2.5 s for its header, and a cold chapter
+  takes longer to transcode) and streams `/track?from_ms=`.
+- **The whole book comes down while you listen.** Playing a book starts a download of the rest of it, from the
+  next chapter to the end and then round to the start, chapter by chapter in the cache task. It waits out a
+  lost network and carries on when Wi-Fi is back. It never overlaps the start of a chapter: card writes starve
+  card reads, so a download only runs once the decoder is 8 s into a chapter (its buffer then rides out the
+  writes) or nothing is playing, and a chapter starting cancels the one in flight (it is fetched again
+  later). Opening another book sets it aside; cancelling it (the ⬇ row on home → Cancel) stops it for that book
+  until a reboot. A book bigger than the card cache only gets the next chapter, one at a time.
+- **Download to card** (long press) does the same for any book, from its first chapter, with a progress page
+  (ring, chapter N of M, Cancel). One book at a time; it takes over from the automatic one.
+- **The card cache** lives in `/cache/<author>/<series or Books>/<title>/<startMs>.mp3`, with a `book.txt` per
+  book (so On this card can open it) and `/cache/index.txt` in insert order. It may use `CACHE_CARD_PERCENT`
+  (80) of the card, less if other files are there, and the oldest chapter goes first when it is full.
+  Chapters are named by where they start in the book, because the sidecar renumbers chapters when it splits
+  a long one.
+- **Progress** goes to BookOrbit through the sidecar every `SAVE_EVERY_SECONDS` (30) while playing, on pause,
+  at the end of each chapter and when another book is opened: `chapter.startMs + elapsed`.
 
 ## Known limits
 
-- Resume is exact for a file on the card; the `?from_ms=` path seeks by byte offset (6 bytes/ms, CBR)
-  and skips the tag header, so it can be a few ms off — `find_sync` re-anchors to the next frame start.
-- Prefetching is not live during playback (single loop); upgrade path is a download task on core 0.
-- Battery: the board comes with or without a 3.7 V LiPo. The backlight dims after 30 s untouched and switches
-  off after 2 min (Settings > Display, kept in NVS); a touch wakes it and is not passed on to the UI, and LVGL
-  stops redrawing while it is dark. There is no USB-power detection (the ADC only reads battery voltage), so
-  "Never" is the setting for a board that lives on its cable.
+- Opening a book needs the sidecar (chapters and saved position come from it), so a book on the card does not
+  play without the network yet, and a position is not saved while offline.
+- Resume from a stream (no card) seeks by byte offset and can be a few ms off; from the card it is exact.
+- No USB-power detection: the ADC only reads battery voltage. The battery percentage is a straight line from
+  3.0 to 4.2 V, which a LiPo's curve is not.
 - BookOrbit's API is unofficial; if a route moves, only `sidecar.py` has to change.
-- License: GPL-3.0 for project code (`LICENSE`); `firmware/` drivers are vendored and keep their upstream
-  licenses (`THIRD-PARTY-NOTICES.md`). Six of them carry no license notice at all, so they cannot be
-  relicensed, and the firmware binary is GPL-3.0 covered because it links ESP32-audioI2S.
-- Not run on hardware from here: the sketch is unverified on a real board.
-- The image builds and runs (healthcheck green, uid 1000, read-only root, cache write verified through the
-  bind mount). Endpoints were checked against a mock BookOrbit shaped like `packages/types/src/audiobook.ts`
-  (a real server was not contacted). BookOrbit's `books/query` defaults to 50 books per page.
+- License: GPL-3.0 for project code (`LICENSE`); the vendored drivers keep their own licenses
+  (`THIRD-PARTY-NOTICES.md`). Several carry no license notice at all, so they cannot be relicensed, and the
+  firmware binary is GPL-3.0 covered because it links ESP32-audioI2S.

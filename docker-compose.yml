@@ -3,13 +3,13 @@ name: espaudiobook
 # Run it inside BookOrbit's compose project so `app` resolves inside the shared network:
 #   docker compose -f docker-compose.yml -f /path/to/bookorbit/docker-compose.yml up -d
 # Standalone (sidecar only): set BOOKORBIT_URL to the host BookOrbit is on, e.g. http://127.0.0.1:3000.
-# The sidecar holds NO credential: the ESP32 owns its session and sends its Bearer token on every
-# request, so the sidecar can only act while the device is asking. Put nginx (or your reverse proxy)
-# in front of it - nginx terminates TLS, the sidecar stays plain http. Do this even on the LAN: the
-# token rides in the URL for the audio stream, so plain http would leak it.
+# The sidecar holds NO credential: the ESP32 sends its BookOrbit API key on every request, so the
+# sidecar can only act while the device is asking. The player itself speaks plain http (no TLS client)
+# and the key rides in the URL for the audio stream; a TLS proxy in front only protects clients that come
+# in through it - turn its access log off for /track.
 services:
   sidecar:
-    image: ajurna/espaudiobook-sidecar:0.1.18
+    image: ajurna/espaudiobook-sidecar:0.1.21
     container_name: espaudiobook-sidecar
     restart: unless-stopped
     init: true

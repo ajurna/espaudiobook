@@ -1,54 +1,58 @@
 # player
 
-Audiobook player for the Waveshare ESP32-S3-Touch-LCD-1.85C. Copied from
-`WS-1.85C/01-Music & Internet Radio Player/Player-PIO` and cut down to one job: browse
-BookOrbit books through the sidecar, play a chapter, cache chapters on the card.
-
-## What changed vs the original
-
-- `WebRadio.*` / `RadioStations.h` gone — the mode button now switches **book list ↔ chapter list**.
-- `AudioPlayer.*` rewritten around book/chapter state instead of a flat MP3 list.
-- New `Sidecar.*`: login, GET, PUT, download-to-card, and the stream URL.
-- Progress is not stored on the device — every `SAVE_EVERY_SECONDS` it PUTs to the sidecar, which
-  passes it to BookOrbit. Reopen a book and it resumes where you left off.
-
-## Flow
-
-1. The credential is `BOOKORBIT_API_KEY` in `config.h` — a BookOrbit 3.8 API key (`bok_…`). No login, no
-   refresh, nothing in NVS: every request carries it as `Authorization: Bearer`.
-2. Roller shows `GET /library`. Tap a book → `GET /books/{id}` + `GET /books/{id}/state` → the
-   chapter holding `positionMs` is selected.
-3. Play: the file on the card if it is cached, otherwise the stream
-   (`GET /track?book=&chapter=&from_ms=&token=` — the audio library cannot send a header, so the
-   key rides in the URL and the sidecar turns it back into a Bearer header for BookOrbit).
-4. The cache task downloads the **next** chapter while you listen. Cache lives in `/cache/<bookId>/`
-   with `cache/index.txt` (`<path> <bytes>`, insert order); over `CACHE_CARD_PERCENT` of the card the oldest
-   entry is dropped, matching the sidecar's rule.
-5. Resuming mid-chapter seeks by bytes (`BYTES_PER_MS`), re-anchored to an MP3 sync word like the
-   sidecar's `find_start`.
-
-## Config (`src/config.h`)
-
-Copy `src/config.example.h` to `src/config.h` and fill it in. Git ignores `config.h`: it holds the Wi-Fi
-password and the BookOrbit key.
-
-`SIDECAR_HOST`, `SIDECAR_PORT`, `BOOKORBIT_API_KEY`, `CACHE_ROOT`, `CACHE_INDEX`,
-`CACHE_CARD_PERCENT`, `SAVE_EVERY_SECONDS`, `BYTES_PER_MS`. Wi-Fi and the original display/volume defines
-are unchanged.
+Audiobook player for the Waveshare ESP32-S3-Touch-LCD-1.85C (V2: ES8311 codec). Started as a copy of
+nishad2m8's `WS-1.85C/01-Music & Internet Radio Player/Player-PIO` with the radio dropped; it now browses
+BookOrbit through the sidecar, plays chapters from the card or streamed, and keeps the book on the card.
+Setup, libraries and the build are in the [top-level README](../README.md#2-player); this file is the map of
+the code.
 
 ## Build
 
 ```
-pio run -e V2        # ES8311 (this board); -e V1 is the PCM5101 build
+pio run -e V2 -t upload        # -e V1 is the PCM5101 board
 ```
 
-`lib/lvgl`, `lib/ESP32-audioI2S-master`, `lib/Audio_ES8311` and `lib/es8311` are junctions to `WS-1.85C/00-❗libraries/` — PlatformIO
-can't read a `file://` dep path containing `❗`, so the links are the workaround. Recreate them with
-`New-Item -ItemType Junction` if you clone without them.
+`lib/lvgl`, `lib/ESP32-audioI2S-master`, `lib/Audio_ES8311` and `lib/es8311` are junctions into
+`../WS-1.85C/00-❗libraries/` (PlatformIO cannot read a `file://` path containing `❗`). Git ignores both the
+clone and the junctions; the top-level README has the two commands that recreate them.
+
+## Config (`src/config.h`)
+
+Copy `src/config.example.h` to `src/config.h` (git ignores it: Wi-Fi password and key). `WIFI_SSID`,
+`WIFI_PASSWORD`, `SIDECAR_HOST`, `SIDECAR_PORT` (plain http), `BOOKORBIT_API_KEY` (a BookOrbit 3.8 `bok_…`
+key, read and write), `TIMEZONE_POSIX` (for the clock; e.g. `GMT0IST,M3.5.0/1,M10.5.0`), and the cache and
+save settings: `CACHE_ROOT`, `CACHE_INDEX`, `CACHE_CARD_PERCENT`, `SAVE_EVERY_SECONDS`, `BYTES_PER_MS`.
+
+## Tasks
+
+| task | core | what it does |
+|---|---|---|
+| `UITask` | 0 | `lv_timer_handler()` every 10 ms: every LVGL call happens here, and the UI is built before it starts (LVGL 8 is not thread-safe). Fed by the watchdog, so it never waits on the network or the card. |
+| `MenuTask` | 0 | The library's worker: fetches menu pages, opens books, starts downloads, deletes and formats. Hands results to the UI under a lock that is only held for a copy. |
+| `AudioTask` | 1 | `audio.loop()`, starting chapters (a cold one blocks while it downloads), auto-advance, the 30 s position saves. |
+| `CacheTask` | 1 | Card downloads: the next chapter, then the whole-book download, one chapter at a time, only while that does not starve the decoder. |
+| `DriverTask` | 1 | Wi-Fi upkeep, and the UI-stall report: after 3 s without a UI heartbeat it prints every task's backtrace (the watchdog reboots at 15 s). |
+
+## Files
+
+- `main.cpp` - init order (display, codec, card, Wi-Fi, UI) and the tasks.
+- `AudioPlayer.*` - the open book's chapters and position, playback, the card cache
+  (`/cache/<author>/<series or Books>/<title>/<startMs>.mp3`, `book.txt`, `index.txt`), "On this card", Storage
+  stats, format, and the whole-book download (asked for, or automatic while playing).
+- `Sidecar.*` - HTTP to the sidecar: GET/PUT with the key as a Bearer header, and download-to-card with an ID3
+  tag dropped and progress reported; the stream URL carries the key as `?token=`.
+- `Menu.*` - the library screen: pages (home, authors, series, books, On this card, Favourites, Settings),
+  long-press options, the download progress page, the Finished screen.
+- `UIController.*` - the player screen from `lib/ui` (EEZ Studio): roller, buttons, arcs, clock, Wi-Fi and
+  battery.
+- `Screen.*` - backlight: dim, off, wake on touch (the waking touch is swallowed), redraws paused while dark.
+- `Favourites.*` - favourite authors, series and books, in NVS.
+- `WiFiManager.*`, `MenuIcons.c` - Wi-Fi connect/reconnect; the menu's row icons.
 
 ## On hardware, check these
 
-- Token lifetime: the device logs in once and never refreshes.
-- The cache task writes the card while the decoder reads it — SD bus contention is the likely first
-  glitch (dropouts while prefetching).
-- Chapter list is capped at `MAX_CHAPTERS` (300), books at `MAX_BOOKS` (40), roller shows 20.
+- SD contention: the decoder reads the card while a download writes it. Downloads wait until a chapter is 8 s
+  in and stop when one starts; dropouts during a download would mean that is not enough.
+- Limits: `MAX_CHAPTERS` (300) per book, 30 rows a menu page, `MAX_CACHED` (4000) chapters in the card index.
+- Internal heap is tight (~30 KB free while playing). The card index, menu lists and roller text are in
+  PSRAM; the chapter tables (open book and download) are static arrays in internal RAM.
