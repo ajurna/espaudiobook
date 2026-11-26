@@ -4,13 +4,22 @@
 #include "UIController.h"
 #include "WiFiManager.h"
 #include "config.h"
+#include "Favourites.h"
 #include <ArduinoJson.h>
+
+extern "C" {   // MenuIcons.c is C: without this the names would not link
+LV_IMG_DECLARE(icon_author);
+LV_IMG_DECLARE(icon_series);
+LV_IMG_DECLARE(icon_book);
+LV_IMG_DECLARE(icon_star);
+}
 
 // What a list row does when tapped (long press: options, for the rows that have any).
 //   h header (inert)  b book  A author  S series  N Authors  C On this card  P Now playing
 //   M next page  V previous page  R retry  L Library (back to home)
 //   c card author folder  d card series folder  k book on the card  X delete (on an options list)
 //   T Settings  G Storage  I info (inert)  Z Format SD card (asks)  F format, confirmed  Q cancel (back)
+//   W Favourites  Y favourite on/off (on an options list)
 struct MenuItem {
     char k;
     char id[16];
@@ -20,13 +29,15 @@ struct MenuItem {
     char title[64];    // b, k: the plain title (a label can carry more, like "5. " or "Next: ")
     char ser[64];      // b, k: the book's series, for its folder on the card
     char path[160];    // c, d, k, X: the card folder the row stands for
+    bool fav;          // A, S, b, k: a favourite, drawn with a star
 };
 
 enum ReqKind : uint8_t {
     R_HOME, R_AUTHORS, R_AUTHOR, R_SERIES,          // from the sidecar
     R_CARD, R_CARD_AUTHOR, R_CARD_SERIES,          // from the card's index
     R_OPEN, R_FINISHED, R_OPTIONS, R_DELETE,
-    R_SETTINGS, R_STORAGE, R_CONFIRM_FORMAT, R_FORMAT
+    R_SETTINGS, R_STORAGE, R_CONFIRM_FORMAT, R_FORMAT,
+    R_FAVS, R_FAV
 };
 
 struct MenuReq {
@@ -38,6 +49,7 @@ struct MenuReq {
     char path[160];    // R_OPTIONS, R_DELETE: the card folder
     Book book;         // R_OPEN; R_FINISHED: the next book in the series
     bool hasBook;      // R_FINISHED: there is a next book
+    char target;       // R_OPTIONS, R_FAV: the kind of row held (A S b k c d C); its identity is in book
     uint32_t gen;
 };
 
@@ -73,6 +85,7 @@ static lv_obj_t* list = NULL;
 static lv_obj_t* titleLabel = NULL;
 static lv_obj_t* statusLabel = NULL;
 static lv_style_t rowStyle, rowPressed, headStyle, infoStyle;
+static lv_style_t iconRow, favRow, iconStyle, starStyle;   // icon rows: room on the left, and right for a star
 static char lastFormat[64] = "";   // the worker's last format result, shown once on the Storage page
 
 static const uint32_t ACCENT = 0x2bddce;   // the player's teal
@@ -164,6 +177,72 @@ static void storagePage() {
     }
 }
 
+// Favourites: authors, then series, then books, paged like the other lists.
+static void favouritesPage(const MenuReq& r) {
+    static const char kinds[] = {'A', 'S', 'b'};
+    static const char* heads[] = {"Authors", "Series", "Books"};
+    if (!Fav_Count()) {
+        snprintf(workStatus, sizeof(workStatus), "Hold an author, series or book");
+        return;
+    }
+    if (r.offset > 0) addItem('V', LV_SYMBOL_UP "  Previous");
+    int idx = 0, rows = 0;
+    bool more = false;
+    for (int k = 0; k < 3 && !more; k++) {
+        bool headed = false;
+        for (int i = 0; i < Fav_Count(); i++) {
+            const Favourite* f = Fav_Get(i);
+            if (f->kind != kinds[k] || idx++ < r.offset) continue;
+            if (rows == PAGE_ROWS) {
+                more = true;
+                break;
+            }
+            if (!headed) addItem('h', heads[k]);
+            headed = true;
+            rows++;
+            if (f->kind == 'A') {
+                addItem('A', f->author, "", f->author);
+            } else if (f->kind == 'S') {
+                addItem('S', f->series, "", f->author, f->series);
+            } else {
+                Book b = {};
+                snprintf(b.id, sizeof(b.id), "%s", f->id);
+                snprintf(b.title, sizeof(b.title), "%s", f->title);
+                snprintf(b.author, sizeof(b.author), "%s", f->author);
+                snprintf(b.series, sizeof(b.series), "%s", f->series);
+                addBook('b', f->title, b);
+            }
+        }
+    }
+    if (more) addItem('M', "More  " LV_SYMBOL_DOWN);
+}
+
+// Every list marks its favourites as it is built, so the UI only draws what it is handed.
+static void markFavourites() {
+    for (int i = 0; i < workCount; i++) {
+        MenuItem& it = work[i];
+        if (it.k == 'A') it.fav = Fav_Has('A', "", it.a, "");
+        else if (it.k == 'S') it.fav = Fav_Has('S', "", it.a, it.s);
+        else if (it.k == 'b' || it.k == 'k') it.fav = it.id[0] && Fav_Has('b', it.id, "", "");
+    }
+}
+
+// A held row: favourite on/off for authors, series and books; Delete from card for card rows.
+static void optionsPage(const MenuReq& r) {
+    addItem('h', r.a);
+    char fk = r.target == 'k' ? 'b' : r.target;
+    if (fk == 'A' || fk == 'S' || (fk == 'b' && r.book.id[0])) {
+        bool has = Fav_Has(fk, r.book.id, r.book.author, r.book.series);
+        addItem('Y', has ? "Remove from favourites" : "Add to favourites");
+    }
+    if (r.path[0]) {
+        bool all = !strcmp(r.path, CACHE_ROOT);
+        MenuItem* x = addItem('X', all ? LV_SYMBOL_TRASH "  Delete everything" : LV_SYMBOL_TRASH "  Delete from card");
+        if (x) snprintf(x->path, sizeof(x->path), "%s", r.path);
+        snprintf(workStatus, sizeof(workStatus), "Deleted chapters download again");
+    }
+}
+
 // "On this card", built from the card's index the same way the library builds author -> series -> book.
 static void cardList(const MenuReq& r) {
     CardEntry* e = (CardEntry*)ps_malloc(sizeof(CardEntry) * PAGE_ROWS);
@@ -227,11 +306,19 @@ static void run(const MenuReq& r) {
         }
         addItem('L', LV_SYMBOL_LIST "  Library");
     } else if (r.kind == R_OPTIONS) {
-        addItem('h', r.a);   // what the options are for
-        bool all = !strcmp(r.path, CACHE_ROOT);
-        MenuItem* x = addItem('X', all ? LV_SYMBOL_TRASH "  Delete everything" : LV_SYMBOL_TRASH "  Delete from card");
-        if (x) snprintf(x->path, sizeof(x->path), "%s", r.path);
-        snprintf(workStatus, sizeof(workStatus), "Chapters download again when played");
+        optionsPage(r);
+    } else if (r.kind == R_FAVS) {
+        favouritesPage(r);
+    } else if (r.kind == R_FAV) {
+        Favourite f = {};
+        f.kind = r.target == 'k' ? 'b' : r.target;
+        snprintf(f.id, sizeof(f.id), "%s", r.book.id);
+        snprintf(f.author, sizeof(f.author), "%s", r.book.author);
+        snprintf(f.series, sizeof(f.series), "%s", r.book.series);
+        snprintf(f.title, sizeof(f.title), "%s", r.book.title);
+        bool had = Fav_Has(f.kind, f.id, f.author, f.series);
+        bool now = Fav_Toggle(f);
+        if (!had && !now) snprintf(workStatus, sizeof(workStatus), "Favourites full (%d)", MAX_FAVOURITES);
     } else if (r.kind == R_DELETE) {
         int n = AudioPlayer_CardDelete(r.path);
         snprintf(workStatus, sizeof(workStatus), "Deleted %d chapters", n);
@@ -273,11 +360,13 @@ static void run(const MenuReq& r) {
         }
         if (r.kind == R_HOME) {
             addItem('h', "Browse");
+            addItem('W', "Favourites");
             addItem('N', LV_SYMBOL_LIST "  Authors");
             addItem('C', LV_SYMBOL_SD_CARD "  On this card");
             addItem('T', LV_SYMBOL_SETTINGS "  Settings");
         }
     }
+    markFavourites();
     publish(r, opened);
 }
 
@@ -373,6 +462,13 @@ static void rowCallback(lv_event_t* e) {
             request(r);   // answered by popping the options and refreshing the list under them
             break;
         }
+        case 'W': push(make(R_FAVS, "Favourites")); break;
+        case 'Y': {   // the options list on top of the stack holds what to toggle
+            MenuReq r = stack[depth - 1];
+            r.kind = R_FAV;
+            request(r);   // answered by popping the options and refreshing the list under them
+            break;
+        }
         case 'T': push(make(R_SETTINGS, "Settings")); break;
         case 'G': push(make(R_STORAGE, "Storage")); break;
         case 'Z': push(make(R_CONFIRM_FORMAT, "Format SD card")); break;
@@ -394,10 +490,27 @@ static void rowLongCallback(lv_event_t* e) {
     const MenuItem& it = shown[i];
     MenuReq r;
     switch (it.k) {
+        case 'A':
+            r = make(R_OPTIONS, "Options", it.a);
+            snprintf(r.book.author, sizeof(r.book.author), "%s", it.a);
+            break;
+        case 'S':
+            r = make(R_OPTIONS, "Options", it.s);
+            snprintf(r.book.author, sizeof(r.book.author), "%s", it.a);
+            snprintf(r.book.series, sizeof(r.book.series), "%s", it.s);
+            break;
+        case 'b':
+        case 'k':
+            r = make(R_OPTIONS, "Options", it.title[0] ? it.title : it.t);
+            snprintf(r.book.id, sizeof(r.book.id), "%s", it.id);
+            snprintf(r.book.title, sizeof(r.book.title), "%s", it.title[0] ? it.title : it.t);
+            snprintf(r.book.author, sizeof(r.book.author), "%s", it.a);
+            snprintf(r.book.series, sizeof(r.book.series), "%s", it.ser);
+            snprintf(r.path, sizeof(r.path), "%s", it.path);   // k: on the card, so it can be deleted too
+            break;
         case 'c':
         case 'd':
-        case 'k':
-            r = make(R_OPTIONS, "Options", it.k == 'k' ? (it.title[0] ? it.title : it.t) : it.t);
+            r = make(R_OPTIONS, "Options", it.t);
             snprintf(r.path, sizeof(r.path), "%s", it.path);
             break;
         case 'C':
@@ -407,7 +520,18 @@ static void rowLongCallback(lv_event_t* e) {
         default:
             return;
     }
+    r.target = it.k;
     push(r);
+}
+
+static const lv_img_dsc_t* iconFor(char k) {
+    switch (k) {
+        case 'A': case 'c': return &icon_author;
+        case 'S': case 'd': return &icon_series;
+        case 'b': case 'k': return &icon_book;
+        case 'W': case 'Y': return &icon_star;
+        default: return NULL;
+    }
 }
 
 static void rebuild() {
@@ -428,9 +552,30 @@ static void rebuild() {
             // SHORT_CLICKED, not CLICKED: LVGL also sends CLICKED on the release that ends a long press
             lv_obj_add_event_cb(row, rowCallback, LV_EVENT_SHORT_CLICKED, (void*)(intptr_t)i);
             lv_obj_add_event_cb(row, rowLongCallback, LV_EVENT_LONG_PRESSED, (void*)(intptr_t)i);
+            const lv_img_dsc_t* icon = iconFor(shown[i].k);
+            if (icon) {   // children of the label, in its padding: no extra layout, taps still reach the row
+                lv_obj_add_style(row, &iconRow, 0);
+                lv_obj_t* img = lv_img_create(row);
+                lv_img_set_src(img, icon);
+                lv_obj_add_style(img, icon == &icon_star ? &starStyle : &iconStyle, 0);
+                lv_obj_align(img, LV_ALIGN_LEFT_MID, -30, 0);
+            }
+            if (shown[i].fav) {
+                lv_obj_add_style(row, &favRow, 0);
+                lv_obj_t* star = lv_img_create(row);
+                lv_img_set_src(star, &icon_star);
+                lv_obj_add_style(star, &starStyle, 0);
+                lv_obj_align(star, LV_ALIGN_RIGHT_MID, 26, 0);
+            }
         }
     }
     lv_obj_scroll_to_y(list, 0, LV_ANIM_OFF);
+
+    // LVGL's objects live in a fixed 48 KB pool; icon rows cost an image object each (two with a star)
+    lv_mem_monitor_t mon;
+    lv_mem_monitor(&mon);
+    Serial.printf("menu: %d rows, LVGL pool %u KB free of %u (%u%% used)\n", shownCount,
+                  (unsigned)(mon.free_size / 1024), (unsigned)(mon.total_size / 1024), mon.used_pct);
 }
 
 static void poll(lv_timer_t* t) {
@@ -440,7 +585,7 @@ static void poll(lv_timer_t* t) {
     bool current = (pendingGen == gen);   // an older answer: the user has already asked for something else
     ReqKind kind = pendingKind;
     bool opened = pendingOpened;
-    bool hasList = kind != R_OPEN && kind != R_DELETE && kind != R_FORMAT;
+    bool hasList = kind != R_OPEN && kind != R_DELETE && kind != R_FORMAT && kind != R_FAV;
     if (current && hasList) {
         memcpy(shown, pending, sizeof(MenuItem) * pendingCount);
         shownCount = pendingCount;
@@ -453,8 +598,8 @@ static void poll(lv_timer_t* t) {
     if (opened) {
         if (depth > 1 && stack[depth - 1].kind == R_FINISHED) depth--;   // done with it: back is home again
         UIController_ShowPlayer(true);
-    } else if (kind == R_DELETE) {
-        if (depth > 1 && stack[depth - 1].kind == R_OPTIONS) depth--;   // back to the list it was deleted from
+    } else if (kind == R_DELETE || kind == R_FAV) {
+        if (depth > 1 && stack[depth - 1].kind == R_OPTIONS) depth--;   // back to the list it came from
         requestTop();
     } else if (kind == R_FORMAT) {
         if (depth > 1 && stack[depth - 1].kind == R_CONFIRM_FORMAT) depth--;   // Storage, with the new numbers
@@ -465,6 +610,7 @@ static void poll(lv_timer_t* t) {
 }
 
 void Menu_Init() {
+    Fav_Init();
     lock = xSemaphoreCreateMutex();
     queue = xQueueCreate(1, sizeof(MenuReq));
     work = (MenuItem*)ps_malloc(sizeof(MenuItem) * MAX_ITEMS);
@@ -483,6 +629,17 @@ void Menu_Init() {
     lv_style_init(&rowPressed);
     lv_style_set_bg_color(&rowPressed, lv_color_hex(ACCENT));
     lv_style_set_text_color(&rowPressed, lv_color_black());
+
+    lv_style_init(&iconRow);
+    lv_style_set_pad_left(&iconRow, 42);
+    lv_style_init(&favRow);
+    lv_style_set_pad_right(&favRow, 34);
+    lv_style_init(&iconStyle);
+    lv_style_set_img_recolor(&iconStyle, lv_color_hex(0xb8b8b8));
+    lv_style_set_img_recolor_opa(&iconStyle, LV_OPA_COVER);
+    lv_style_init(&starStyle);
+    lv_style_set_img_recolor(&starStyle, lv_color_hex(0xedf321));   // the player's yellow
+    lv_style_set_img_recolor_opa(&starStyle, LV_OPA_COVER);
 
     lv_style_init(&infoStyle);
     lv_style_set_text_font(&infoStyle, &lv_font_montserrat_14);
