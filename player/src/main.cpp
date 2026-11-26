@@ -202,6 +202,12 @@ void setup()
     WiFi_Init(); // Returns quickly, connects in background
     esp_task_wdt_reset(); // Feed watchdog
     
+    // Build the UI before UI_Task starts calling lv_timer_handler(): LVGL is not thread-safe, and creating
+    // objects here while that task runs on the other core left LVGL's event chain pointing at a dead stack
+    // frame - the first lv_obj_clean() after boot (opening any menu entry) then crashed.
+    UIController_Init();
+    esp_task_wdt_reset(); // Feed watchdog
+
     // Create tasks with load balancing across cores
     Serial.println("Starting tasks...");
 
@@ -229,10 +235,6 @@ void setup()
 
     // Brief delay to let tasks start
     vTaskDelay(pdMS_TO_TICKS(100)); // Reduced from 200ms
-    esp_task_wdt_reset(); // Feed watchdog
-
-    // Initialize the UI controller
-    UIController_Init();
     esp_task_wdt_reset(); // Feed watchdog
 
     Serial.println("Boot complete!");
