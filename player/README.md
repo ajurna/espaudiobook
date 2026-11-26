@@ -40,7 +40,8 @@ save settings: `CACHE_ROOT`, `CACHE_INDEX`, `CACHE_CARD_PERCENT`, `SAVE_EVERY_SE
   (`/cache/<author>/<series or Books>/<title>/<startMs>.mp3`, `book.txt`, `index.txt`), "On this card", Storage
   stats, format, and the whole-book download (asked for, or automatic while playing).
 - `Sidecar.*` - HTTP to the sidecar: GET/PUT with the key as a Bearer header, and download-to-card with an ID3
-  tag dropped and progress reported; the stream URL carries the key as `?token=`.
+  tag dropped and progress reported; the stream URL carries the key as `?token=`. `Sidecar_Online()` says whether
+  the sidecar can be reached (a 2 s `/healthz` check, remembered for a minute), and every request checks it.
 - `Menu.*` - the library screen: pages (home, authors, series, books, On this card, Favourites, Settings),
   long-press options, the download progress page, the Finished screen.
 - `UIController.*` - the player screen from `lib/ui` (EEZ Studio): roller, buttons, arcs, clock, Wi-Fi and
@@ -50,6 +51,8 @@ save settings: `CACHE_ROOT`, `CACHE_INDEX`, `CACHE_CARD_PERCENT`, `SAVE_EVERY_SE
 - `Power.*` - deep sleep: shuts down audio, downloads, codec, amp, backlight, panel, card and Wi-Fi, wakes on a
   touch (GPIO4); releases the held pins at boot.
 - `Favourites.*` - favourite authors, series and books, in NVS.
+- `Positions.*` - the device's copy of each book's position, in NVS: what a book resumes from offline, and
+  what the cache task sends to BookOrbit once the sidecar answers again.
 - `WiFiManager.*`, `MenuIcons.c` - Wi-Fi connect/reconnect; the menu's row icons.
 
 ## On hardware, check these

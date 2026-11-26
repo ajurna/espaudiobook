@@ -74,6 +74,9 @@ void AudioPlayer_GetDownload(DownloadStatus* out);
 void AudioPlayer_DownloadHeartbeat();
 
 bool AudioPlayer_HasBook();
+// The book last opened, kept across reboots (NVS), so the offline home can offer to carry on with it: online,
+// BookOrbit's Continue listening does that. False when no book has been opened yet.
+bool AudioPlayer_LastBook(Book* out);
 // The book was marked unread upstream (its position moved to the start): if it is the one loaded and not
 // playing, play starts from the beginning too, instead of from where it was left and saving that back.
 void AudioPlayer_RestartIfLoaded(const char* bookId);
@@ -85,6 +88,11 @@ bool AudioPlayer_Play();
 void AudioPlayer_Stop();
 bool AudioPlayer_TogglePlayPause();
 bool AudioPlayer_PlayFailed();
+// Why the last play failed, when there is a short reason to show ("Offline": that chapter is not on the card
+// and the sidecar cannot be reached), or NULL.
+const char* AudioPlayer_FailReason();
+// Why the last OpenBook failed, for the menu's status line.
+const char* AudioPlayer_OpenError();
 bool AudioPlayer_Next();
 bool AudioPlayer_Previous();
 

@@ -218,12 +218,32 @@ SLPIN/SLPOUT, which the stock driver lacks).
   Chapters are named by where they start in the book, because the sidecar renumbers chapters when it splits
   a long one.
 - **Progress** goes to BookOrbit through the sidecar every `SAVE_EVERY_SECONDS` (30) while playing, on pause,
-  at the end of each chapter and when another book is opened: `chapter.startMs + elapsed`.
+  at the end of each chapter and when another book is opened: `chapter.startMs + elapsed`. The device keeps
+  its own copy too (NVS, one record per book, with BookOrbit's revision of the position it replaced).
+
+### Offline
+
+Offline is no Wi-Fi, or Wi-Fi with no sidecar behind it (a phone hotspot): a 2 s `/healthz` check decides, and
+every request checks it first, so nothing waits out a timeout.
+
+- **Opening a book** online also saves the sidecar's chapter list in the book's folder (`chapters.json`, next
+  to `book.txt`); so does Download to card. Offline the book opens from that list and resumes from the
+  device's own copy of the position. A book downloaded before this has no list yet: open it once online.
+- **Only what is on the card plays.** Chapters not on the card are marked ✕ in the roller; reaching one stops
+  playback with "Offline" instead of skipping on. If the place a book was left is not on the card, it opens
+  at the nearest chapter that is.
+- **Positions reached offline** are kept as pending and sent once the sidecar answers (the cache task, one book
+  every 5 s). If BookOrbit's position moved in the meantime (the book was played elsewhere), the further one
+  is kept. A book finished offline is marked read then too; the Finished screen shows no next book offline.
+- **Menus**: home becomes the book last played (remembered across reboots, so it is there after deep sleep),
+  On this card, Favourites, Retry and Settings; Authors, Continue listening and Mark
+  read/unread need the sidecar. The clock shows the time it was last set to (it survives deep sleep), or
+  "Offline" if it was never set since power-up.
 
 ## Known limits
 
-- Opening a book needs the sidecar (chapters and saved position come from it), so a book on the card does not
-  play without the network yet, and a position is not saved while offline.
+- Offline, only chapters on the card play, and a book downloaded before the chapter list was kept with it
+  needs one online open first.
 - Resume from a stream (no card) seeks by byte offset and can be a few ms off; from the card it is exact.
 - No USB-power detection: the ADC only reads battery voltage. The battery percentage is a straight line from
   3.0 to 4.2 V, which a LiPo's curve is not.

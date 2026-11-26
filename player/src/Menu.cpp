@@ -6,6 +6,7 @@
 #include "config.h"
 #include "Favourites.h"
 #include "Screen.h"
+#include "Positions.h"
 #include <ArduinoJson.h>
 
 extern "C" {   // MenuIcons.c is C: without this the names would not link
@@ -276,16 +277,22 @@ static bool markRead(const MenuReq& r) {
     } else {
         path = String("/books/") + r.book.id + "/read-status";
     }
-    String reply = WiFi_IsConnected() ? Sidecar_Put(path.c_str(), read ? "{\"status\":\"read\"}" : "{\"status\":\"unread\"}")
-                                      : String();
+    int status = 0;
+    String reply = Sidecar_Put(path.c_str(), read ? "{\"status\":\"read\"}" : "{\"status\":\"unread\"}", &status);
     JsonDocument d;
     if (!reply.length() || deserializeJson(d, reply) || !d["of"].is<int>()) {
-        snprintf(workStatus, sizeof(workStatus), WiFi_IsConnected() ? "Sidecar not reachable" : "Waiting for Wi-Fi");
+        snprintf(workStatus, sizeof(workStatus), status == 0 ? "Offline - try again online" : "The sidecar said no (%d)",
+                 status);
         return false;
     }
     int marked = d["marked"] | 0, of = d["of"] | 0;
     if (!read) {
-        for (JsonVariant id : d["ids"].as<JsonArray>()) AudioPlayer_RestartIfLoaded(id.as<const char*>());
+        for (JsonVariant id : d["ids"].as<JsonArray>()) {
+            const char* bookId = id.as<const char*>();
+            AudioPlayer_RestartIfLoaded(bookId);
+            SavedPos sp;   // a place kept on the device must not be sent back over the reset one
+            if (bookId && Pos_Get(bookId, &sp)) Pos_Save(bookId, 0, -1, false);
+        }
     }
     if (marked < of) {
         snprintf(workStatus, sizeof(workStatus), "Marked %d of %d - try again", marked, of);
@@ -346,7 +353,7 @@ static void run(const MenuReq& r) {
 
     if (r.kind == R_OPEN) {
         opened = AudioPlayer_OpenBook(r.book);
-        if (!opened) snprintf(workStatus, sizeof(workStatus), "Could not open that book");
+        if (!opened) snprintf(workStatus, sizeof(workStatus), "%s", AudioPlayer_OpenError());
     } else if (r.kind == R_FINISHED) {
         addItem('h', r.a);   // the book that just ended
         if (r.hasBook) {
@@ -438,18 +445,33 @@ static void run(const MenuReq& r) {
             snprintf(row, sizeof(row), LV_SYMBOL_DOWNLOAD "  %s", dl.title);
             addItem('O', row);
         }
-        bool ok = WiFi_IsConnected() && fetchList(path, r);
+        bool online = Sidecar_Online();
+        bool ok = online && fetchList(path, r);
         if (!ok) {
-            snprintf(workStatus, sizeof(workStatus), WiFi_IsConnected() ? "Sidecar not reachable"
-                                                                        : "Waiting for Wi-Fi");
-            addItem('R', LV_SYMBOL_REFRESH "  Retry");
+            snprintf(workStatus, sizeof(workStatus), "%s",
+                     !WiFi_IsConnected() ? "Offline: no Wi-Fi" : online ? "Sidecar error" : "Offline: no sidecar");
         }
-        if (r.kind == R_HOME) {
+        if (r.kind == R_HOME && !online) {   // what works offline: the card
+            Book last;
+            if (!AudioPlayer_HasBook() && AudioPlayer_LastBook(&last)) {   // after a reboot: carry on with it
+                char label[96];
+                snprintf(label, sizeof(label), LV_SYMBOL_PLAY "  %s", last.title);
+                addBook('b', label, last);
+            }
+            addItem('h', "Offline - books on the card");
+            addItem('C', LV_SYMBOL_SD_CARD "  On this card");
+            addItem('W', "Favourites");
+            addItem('R', LV_SYMBOL_REFRESH "  Retry");
+            addItem('T', LV_SYMBOL_SETTINGS "  Settings");
+        } else if (r.kind == R_HOME) {
+            if (!ok) addItem('R', LV_SYMBOL_REFRESH "  Retry");
             addItem('h', "Browse");
             addItem('W', "Favourites");
             addItem('N', LV_SYMBOL_LIST "  Authors");
             addItem('C', LV_SYMBOL_SD_CARD "  On this card");
             addItem('T', LV_SYMBOL_SETTINGS "  Settings");
+        } else if (!ok) {
+            addItem('R', LV_SYMBOL_REFRESH "  Retry");
         }
     }
     markFavourites();
@@ -464,8 +486,9 @@ static void Menu_Task(void* parameter) {
     MenuReq r;
     while (true) {
         if (xQueueReceive(queue, &r, portMAX_DELAY) != pdTRUE) continue;
-        // Wi-Fi comes up a few seconds after boot: hold the first list until it does, then fetch.
-        for (int i = 0; i < 40 && !WiFi_IsConnected() && needsNetwork(r.kind); i++) {
+        // Wi-Fi comes up a few seconds after boot: hold the first list until it does (6 s at most - with no
+        // network about, the offline home comes up after that), then fetch.
+        for (int i = 0; i < 24 && !WiFi_IsConnected() && needsNetwork(r.kind); i++) {
             vTaskDelay(pdMS_TO_TICKS(250));
             MenuReq newer;
             if (xQueuePeek(queue, &newer, 0) == pdTRUE) break;   // the user already moved on

@@ -13,16 +13,69 @@ static String url(const char* path) {
 
 static void begin(HTTPClient& http, const char* path) {
     http.begin(url(path));
+    http.setConnectTimeout(3000);   // a sidecar that is there connects at once; one that is not should fail fast
     http.setTimeout(30000);   // /prepare can sit through a cold transcode
     if (token.length()) http.addHeader("Authorization", "Bearer " + token);
 }
 
+// Reachability. Any answer at all (even a 404) means the sidecar is there; a connection that cannot be made
+// means it is not. A failure is believed for RETRY_MS, an answer for FRESH_MS; after that /healthz is asked.
+#define FRESH_MS 60000
+#define RETRY_MS 15000
+static volatile int8_t reach = -1;   // -1 not known, 0 unreachable, 1 answered
+static volatile uint32_t reachAt = 0;
+static SemaphoreHandle_t probeLock = xSemaphoreCreateMutex();
 
-String Sidecar_Get(const char* path) {
-    if (!WiFi_IsConnected() || !token.length()) return "";
+static void setReach(int8_t r) {
+    if (r != reach) Serial.printf("sidecar: %s\n", r == 1 ? "reachable (online)" : "unreachable (offline)");
+    reach = r;
+    reachAt = millis();
+}
+
+static void noteResult(int code) {
+    if (code > 0) setReach(1);
+    else if (code == HTTPC_ERROR_CONNECTION_REFUSED || code == HTTPC_ERROR_NOT_CONNECTED) setReach(0);
+    // anything else (a read timeout on a slow transcode, a dropped stream) says nothing about reachability
+}
+
+bool Sidecar_Online() {
+    if (!WiFi_IsConnected()) {
+        if (reach != -1) Serial.println("sidecar: no Wi-Fi (offline)");
+        reach = -1;   // a new network gets a fresh check
+        return false;
+    }
+    uint32_t age = millis() - reachAt;
+    if (reach == 1 && age < FRESH_MS) return true;
+    if (reach == 0 && age < RETRY_MS) return false;
+    if (xSemaphoreTake(probeLock, pdMS_TO_TICKS(3000)) != pdTRUE) return reach == 1;
+    age = millis() - reachAt;   // another task may have just asked
+    if (!(reach == 1 && age < FRESH_MS) && !(reach == 0 && age < RETRY_MS)) {
+        HTTPClient http;
+        http.begin(url("/healthz"));
+        http.setConnectTimeout(2000);
+        http.setTimeout(2000);
+        int code = http.GET();
+        http.end();
+        setReach(code == 200 ? 1 : 0);
+    }
+    bool up = reach == 1;
+    xSemaphoreGive(probeLock);
+    return up;
+}
+
+bool Sidecar_KnownOnline() {
+    return WiFi_IsConnected() && reach == 1;
+}
+
+
+String Sidecar_Get(const char* path, int* status) {
+    if (status) *status = 0;
+    if (!token.length() || !Sidecar_Online()) return "";
     HTTPClient http;
     begin(http, path);
     int code = http.GET();
+    noteResult(code);
+    if (status) *status = code > 0 ? code : 0;
     if (code != 200) {
         Serial.printf("sidecar GET %s: %d\n", path, code);
         http.end();
@@ -33,11 +86,14 @@ String Sidecar_Get(const char* path) {
     return body;
 }
 
-String Sidecar_Put(const char* path, const char* body) {
-    if (!WiFi_IsConnected() || !token.length()) return "";
+String Sidecar_Put(const char* path, const char* body, int* status) {
+    if (status) *status = 0;
+    if (!token.length() || !Sidecar_Online()) return "";
     HTTPClient http;
     begin(http, path);
     int code = http.PUT(String(body));
+    noteResult(code);
+    if (status) *status = code > 0 ? code : 0;
     if (code != 200) {
         Serial.printf("sidecar PUT %s: %d\n", path, code);
         http.end();
@@ -78,7 +134,7 @@ static uint8_t* allocBlock(int* size) {
 }
 
 long Sidecar_Download(const char* path, const char* saveTo, const volatile bool* cancel, volatile long* progress) {
-    if (!WiFi_IsConnected() || !token.length() || !SD_IsAvailable()) return 0;
+    if (!token.length() || !SD_IsAvailable() || !Sidecar_Online()) return 0;
     File f = SD_MMC.open(saveTo, FILE_WRITE);
     if (!f) {
         Serial.printf("card: cannot create %s\n", saveTo);
@@ -89,6 +145,7 @@ long Sidecar_Download(const char* path, const char* saveTo, const volatile bool*
     begin(http, path);
     http.setTimeout(60000);   // a cold chapter is a full transcode before the first byte
     int code = http.GET();
+    noteResult(code);
     long expected = (code == 200) ? http.getSize() : 0;   // -1 if the server sent no Content-Length
     long received = 0, written = 0;
     bool ok = (code == 200);

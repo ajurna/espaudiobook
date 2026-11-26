@@ -10,7 +10,9 @@
 
 #include "SD_Card.h"
 #include "WiFiManager.h"
+#include "Positions.h"
 #include <ArduinoJson.h>
+#include <Preferences.h>
 
 // Player state
 static bool isPlaying = false;
@@ -32,6 +34,13 @@ static uint32_t chapterDur[MAX_CHAPTERS];
 static char chapterLabel[MAX_CHAPTERS][32];
 static char chapterAsset[MAX_CHAPTERS][41];   // asset ids are exactly 40 chars, +NUL
 static int chapterCount = 0;
+// Offline, a book is played from what the card holds: the chapter list saved with it (chapters.json) and the
+// chapters it has. The ones it lacks are marked in the roller and stop playback when reached.
+static bool chapterOnCard[MAX_CHAPTERS];
+#define MISSING_MARK "\xEF\x80\x8D "   // LV_SYMBOL_CLOSE: in the font, and this file needs no LVGL header
+static int32_t currentRev = -1;          // BookOrbit's revision of the open book's position, -1 not known
+static const char* failReason = NULL;    // a short reason the last play failed, for the player screen
+static char openError[48] = "";
 
 // Card cache, filed the way the library menu shows it: /cache/<author>/<series or Books>/<title>/<startMs>.mp3,
 // a book.txt in each book folder (id, title, author, series) so "On this card" can open it, and
@@ -105,6 +114,10 @@ static void cardName(char* out, const char* s) {
 
 static String bookInfo(const char* dir) {
     return String(dir) + "/book.txt";
+}
+
+static String chapterList(const char* dir) {
+    return String(dir) + "/chapters.json";
 }
 
 // The id in a folder's book.txt, or "" when there is none.
@@ -381,12 +394,29 @@ static long positionMs() {
     return (long)chapterStart[selectedChapter] + 1000L * (long)sec;
 }
 
+static int32_t replyRevision(const String& reply) {
+    JsonDocument d;
+    if (!reply.length() || deserializeJson(d, reply)) return -1;
+    return d["revision"] | -1;
+}
+
+// Sent to BookOrbit when the sidecar answers; kept on the device either way, as pending when nothing answered,
+// for the sync to send later. A refusal (4xx: a position the sidecar will not take) is not retried.
 static void putPosition(long ms) {
     if (ms < 0 || !current.id[0] || selectedChapter >= chapterCount) return;
     char body[128];
     snprintf(body, sizeof(body), "{\"book\":\"%s\",\"assetId\":\"%s\",\"positionMs\":%ld}",
              current.id, chapterAsset[selectedChapter], ms);
-    Sidecar_Put("/state", body);
+    int status = 0;
+    String reply = Sidecar_Put("/state", body, &status);
+    if (status == 200) {
+        int32_t rev = replyRevision(reply);
+        if (rev >= 0) currentRev = rev;
+        Pos_Save(current.id, (uint32_t)ms, currentRev, false);
+    } else {
+        Pos_Save(current.id, (uint32_t)ms, currentRev, status == 0);
+        if (status == 0) Serial.printf("position: book %s at %ld ms kept on the device (offline)\n", current.id, ms);
+    }
 }
 
 static void SavePosition() {
@@ -421,6 +451,10 @@ static bool playChapterOn(int chapter, uint32_t offsetSec) {
         }
         playFromCard = true;
         if (!audio.connecttoFS(SD_MMC, path, framePos(path, (long)offsetSec * 1000 * BYTES_PER_MS))) return false;
+    } else if (!Sidecar_Online()) {
+        Serial.printf("play: chapter %d is not on the card and the sidecar is offline\n", chapter + 1);
+        failReason = "Offline";
+        return false;
     } else {
         // Streaming (no card, or the card copy failed): the audio library only waits 2.5 s for the response
         // header, so a cold chapter has to be transcoded server-side first. After that the stream is instant.
@@ -469,7 +503,12 @@ static void finishBook() {
     playIntent = false;
     char path[48];
     snprintf(path, sizeof(path), "/books/%s/finished", current.id);
-    String reply = Sidecar_Put(path, "{}");
+    int status = 0;
+    String reply = Sidecar_Put(path, "{}", &status);
+    if (status == 0) {   // nothing answered: marked read once the sidecar is back (see syncStep)
+        Pos_SetFinished(current.id);
+        Serial.printf("book %s finished offline: marked read when online\n", current.id);
+    }
     finishedHasNext = false;
     if (reply.length()) {
         JsonDocument d;
@@ -488,19 +527,103 @@ static void finishBook() {
     finishedReady = true;
 }
 
-// Book detail plus the state the sidecar keeps on BookOrbit, so a book reopens where it was left.
+// The book's folder with what opening it offline needs: book.txt (also what "On this card" lists by) and the
+// sidecar's chapter list as it came. Written whenever the book is opened or downloaded online, so the list on
+// the card is the one its chapter files were named from. Not under cacheLock: a chapter download holds that for
+// up to a minute, and these are files of their own (FatFs serialises the card itself).
+static void saveBookFiles(const char* dir, const Book& book, const String& body) {
+    if (!dir[0] || !SD_IsAvailable() || !cacheCap) return;
+    mkdirs(dir);
+    String info = bookInfo(dir);
+    if (!SD_MMC.exists(info.c_str())) {
+        File f = SD_MMC.open(info.c_str(), FILE_WRITE);
+        if (f) {
+            f.printf("%s\n%s\n%s\n%s\n", book.id, book.title, book.author, book.series);
+            f.close();
+        }
+    }
+    File f = SD_MMC.open(chapterList(dir).c_str(), FILE_WRITE);
+    if (f) {
+        f.print(body);
+        f.close();
+    } else {
+        Serial.printf("card: cannot write %s\n", chapterList(dir).c_str());
+    }
+}
+
+static String readChapterList(const char* dir) {
+    if (!dir[0] || !SD_IsAvailable()) return "";
+    File f = SD_MMC.open(chapterList(dir).c_str());
+    String body = f ? f.readString() : String();
+    if (f) f.close();
+    return body;
+}
+
+// Which chapters of the open book have a copy on the card, from the index (no card access).
+static void markCardChapters() {
+    size_t n = strlen(bookDir);
+    int* mine = (int*)ps_malloc(sizeof(int) * MAX_CHAPTERS);
+    int found = 0;
+    if (mine && xSemaphoreTake(cacheLock, pdMS_TO_TICKS(2000)) == pdTRUE) {
+        for (int i = 0; i < cachedCount && found < MAX_CHAPTERS; i++) {
+            if (!strncmp(cachedPath[i], bookDir, n) && cachedPath[i][n] == '/') mine[found++] = i;
+        }
+        char path[CACHE_PATH];
+        for (int c = 0; c < chapterCount; c++) {
+            cardPath(path, bookDir, chapterStart[c]);
+            chapterOnCard[c] = false;
+            for (int k = 0; k < found && !chapterOnCard[c]; k++) chapterOnCard[c] = !strcmp(cachedPath[mine[k]], path);
+        }
+        xSemaphoreGive(cacheLock);
+    } else {
+        for (int c = 0; c < chapterCount; c++) chapterOnCard[c] = true;   // cannot tell: try them
+    }
+    free(mine);
+}
+
+// The chapter and the offset in it for a book-time position. A position past every chapter stays at 0.
+static void seekTo(uint32_t posMs) {
+    selectedChapter = 0;
+    resumeSec = 0;
+    for (int i = 0; i < chapterCount; i++) {
+        if (posMs >= chapterStart[i] && posMs < chapterStart[i] + chapterDur[i]) {
+            selectedChapter = i;
+            resumeSec = (posMs - chapterStart[i]) / 1000;
+            return;
+        }
+    }
+}
+
+// Book detail and where it was left: from the sidecar when it answers (its chapter list is then saved on the
+// card), otherwise from the card and the device's own copy of the position.
 static bool loadBook(const Book& book) {
     char path[64];
     snprintf(path, sizeof(path), "/books/%s", book.id);
-    String body = Sidecar_Get(path);
-    if (!body.length()) return false;
+    int status = 0;
+    String body = Sidecar_Get(path, &status);
+    char dir[CACHE_PATH] = "";
+    bool card = SD_IsAvailable() && cacheCap > 0;
+    if (card) makeBookDir(book, dir);
+    bool offline = !body.length() && status == 0;   // no answer, as opposed to the sidecar saying no
+    if (offline && card) body = readChapterList(dir);
+    if (!body.length()) {
+        // a folder with no chapter list: downloaded before the list was kept with it
+        bool onCard = offline && card && SD_MMC.exists(bookInfo(dir).c_str());
+        snprintf(openError, sizeof(openError), "%s", !offline ? "Could not open that book"
+                                                     : onCard ? "Offline: open it once online first"
+                                                              : "Offline, and not on the card");
+        return false;
+    }
 
     JsonDocument doc;
-    if (deserializeJson(doc, body)) return false;
-    if (doc["chapters"].as<JsonArray>().size() == 0) return false;
+    if (deserializeJson(doc, body) || doc["chapters"].as<JsonArray>().size() == 0) {
+        snprintf(openError, sizeof(openError), "Could not open that book");
+        return false;
+    }
+    if (!offline && card) saveBookFiles(dir, book, body);
 
     current = book;
-    makeBookDir(current, bookDir);
+    snprintf(bookDir, sizeof(bookDir), "%s", dir);
     chapterCount = 0;
     for (JsonVariant c : doc["chapters"].as<JsonArray>()) {
         if (chapterCount >= MAX_CHAPTERS) break;
@@ -508,25 +631,67 @@ static bool loadBook(const Book& book) {
         chapterDur[chapterCount] = c["durationMs"].as<uint32_t>();
         snprintf(chapterAsset[chapterCount], 41, "%s", c["assetId"].as<const char*>());
         snprintf(chapterLabel[chapterCount], 32, "%d %s", chapterCount + 1, c["title"].as<const char*>());
+        chapterOnCard[chapterCount] = true;
         chapterCount++;
     }
 
-    selectedChapter = 0;
-    resumeSec = 0;
-    snprintf(path, sizeof(path), "/books/%s/state", book.id);
-    String state = Sidecar_Get(path);
-    if (state.length()) {
+    // Where it was left. Online, BookOrbit's position, unless the device holds a newer one it has not sent: that
+    // stands if BookOrbit has not moved since (same revision) or it is further along; the sync sends it.
+    uint32_t posMs = 0;
+    bool haveServer = false;
+    currentRev = -1;
+    SavedPos local;
+    bool hasLocal = Pos_Get(book.id, &local);
+    if (!offline) {
+        snprintf(path, sizeof(path), "/books/%s/state", book.id);
+        String state = Sidecar_Get(path, &status);
         JsonDocument sdoc;
-        if (!deserializeJson(sdoc, state)) {
-            uint32_t posMs = sdoc["positionMs"].as<uint32_t>();
-            for (int i = 0; i < chapterCount; i++) {
-                if (posMs >= chapterStart[i] && posMs < chapterStart[i] + chapterDur[i]) {
-                    selectedChapter = i;
-                    resumeSec = (posMs - chapterStart[i]) / 1000;
-                    break;
-                }
+        if (status == 200 && !deserializeJson(sdoc, state)) {   // "null" for a book never played
+            haveServer = true;
+            posMs = sdoc["positionMs"] | 0;
+            currentRev = sdoc["revision"] | -1;
+        }
+    }
+    if (haveServer && hasLocal && local.pending) {
+        if (local.rev == currentRev || local.ms >= posMs) {
+            Serial.printf("book %s: the device's %u ms stands over BookOrbit's %u ms (sent by the sync)\n", book.id,
+                          (unsigned)local.ms, (unsigned)posMs);
+            posMs = local.ms;
+        } else {
+            Serial.printf("book %s: listened to elsewhere since (BookOrbit %u ms, here %u ms): BookOrbit's kept\n",
+                          book.id, (unsigned)posMs, (unsigned)local.ms);
+            Pos_Save(book.id, posMs, currentRev, false);
+        }
+    } else if (!haveServer && hasLocal) {
+        posMs = local.ms;
+        currentRev = local.rev;
+    }
+    seekTo(posMs);
+
+    if (offline) {   // only what the card holds can play
+        markCardChapters();
+        int have = 0;
+        for (int i = 0; i < chapterCount; i++) {
+            if (chapterOnCard[i]) {
+                have++;
+                continue;
+            }
+            char label[32];
+            snprintf(label, sizeof(label), "%s", chapterLabel[i]);
+            snprintf(chapterLabel[i], 32, MISSING_MARK "%s", label);
+        }
+        if (!chapterOnCard[selectedChapter]) {   // the place it was left is not here: the nearest that is
+            int to = -1;
+            for (int i = selectedChapter + 1; i < chapterCount && to < 0; i++) if (chapterOnCard[i]) to = i;
+            for (int i = selectedChapter - 1; i >= 0 && to < 0; i--) if (chapterOnCard[i]) to = i;
+            Serial.printf("book %s: chapter %d is not on the card, starting at chapter %d\n", book.id,
+                          selectedChapter + 1, to + 1);
+            if (to >= 0) {
+                selectedChapter = to;
+                resumeSec = 0;
             }
         }
+        Serial.printf("book %s: offline, %d of %d chapters on the card\n", book.id, have, chapterCount);
     }
     Serial.printf("book %s: %d chapters, resume chapter %d at %us\n", current.id, chapterCount,
                   selectedChapter, (unsigned)resumeSec);
@@ -549,6 +714,7 @@ bool AudioPlayer_Init() {
     }
 
     audio.setVolume(currentVolume);
+    Pos_Init();
     cacheLock = xSemaphoreCreateMutex();
     bookLock = xSemaphoreCreateMutex();
     dlStartLock = xSemaphoreCreateMutex();
@@ -671,8 +837,9 @@ static volatile uint32_t dlInFlightDur = 0;    // its length, for the expected s
 
 // One chapter of the download, when prefetching has nothing to do and a download would not starve playback.
 static void downloadStep() {
-    // an automatic download waits out a lost network instead of failing: it carries on when Wi-Fi is back
-    if (dlAuto && !WiFi_IsConnected()) return;
+    // an automatic download waits out a lost network (or a sidecar out of reach) instead of failing: it carries
+    // on when the sidecar answers again
+    if (dlAuto && !Sidecar_Online()) return;
     uint32_t gen = dlGen;
     int done = dlNext;
     if (done >= dlCount) return;
@@ -745,7 +912,7 @@ void AudioPlayer_DownloadHeartbeat() {
         lastBytes = 0;
     }
     const char* state = ch >= 0                          ? "downloading"
-                      : (dlAuto && !WiFi_IsConnected()) ? "waiting for Wi-Fi"
+                      : (dlAuto && !Sidecar_KnownOnline()) ? "waiting for the sidecar (offline)"
                       : !SD_IsAvailable()               ? "waiting for the card"
                       : !prefetchAllowed()              ? "waiting for playback (a chapter is starting or <8 s in)"
                                                         : "between chapters";
@@ -788,6 +955,71 @@ void AudioPlayer_DownloadHeartbeat() {
 }
 
 // Fills the card with the next chapter, in the background, then with any book asked for in full
+// Sends what the device kept while offline: one book per call, from the cache task, once the sidecar answers.
+// A position stands if BookOrbit has not moved since it was taken (same revision) or it is further along;
+// otherwise the book was listened to elsewhere meanwhile and BookOrbit's is kept. Then a book finished offline
+// is marked read.
+static void syncStep() {
+    static uint32_t lastTry = 0;
+    char id[16];
+    if (millis() - lastTry < 5000 || !Pos_NextPending(id)) return;
+    lastTry = millis();
+    if (!Sidecar_Online()) return;
+    bool loaded = !strcmp(id, current.id);
+    if (loaded && isPlaying) return;   // the playing book sends its own position every 30 s
+    SavedPos p;
+    if (!Pos_Get(id, &p)) return;
+
+    char path[48];
+    snprintf(path, sizeof(path), "/books/%s/state", id);
+    int status = 0;
+    String state = Sidecar_Get(path, &status);
+    if (status == 0) return;   // no answer: next time
+    JsonDocument sdoc;
+    uint32_t serverMs = 0;
+    int32_t serverRev = -1;
+    if (status == 200 && !deserializeJson(sdoc, state)) {
+        serverMs = sdoc["positionMs"] | 0;
+        serverRev = sdoc["revision"] | -1;
+    }
+    int32_t rev = serverRev;
+    bool keepServer = false;   // listened to elsewhere since: BookOrbit's position wins
+    if (p.pending && status == 200) {
+        if (p.rev == serverRev || serverRev < 0 || p.ms >= serverMs) {
+            char body[96];
+            snprintf(body, sizeof(body), "{\"book\":\"%s\",\"assetId\":\"\",\"positionMs\":%lu}", id, (unsigned long)p.ms);
+            int put = 0;
+            String reply = Sidecar_Put("/state", body, &put);
+            if (put == 0) return;   // no answer: next time
+            if (put == 200) rev = replyRevision(reply);
+            Serial.printf("sync: book %s position %u ms %s\n", id, (unsigned)p.ms, put == 200 ? "sent" : "refused");
+        } else {
+            keepServer = true;
+            Serial.printf("sync: book %s was listened to elsewhere (BookOrbit %u ms, here %u ms): BookOrbit's kept\n",
+                          id, (unsigned)serverMs, (unsigned)p.ms);
+        }
+    }   // the state could not be read (the book is gone, say): nothing to compare with, the position is dropped
+    if (p.finished) {
+        snprintf(path, sizeof(path), "/books/%s/finished", id);
+        int put = 0;
+        Sidecar_Put(path, "{}", &put);
+        if (put == 0) return;
+        Serial.printf("sync: book %s marked read (%d)\n", id, put);
+    }
+    if (keepServer) {   // the device takes BookOrbit's position, and the open book moves there if idle
+        Pos_Save(id, serverMs, serverRev, false);
+        Pos_Synced(id, serverMs, serverRev);
+        if (loaded && !isPlaying && !playIntent) {
+            xSemaphoreTake(bookLock, portMAX_DELAY);
+            seekTo(serverMs);
+            xSemaphoreGive(bookLock);
+        }
+    } else {
+        Pos_Synced(id, p.ms, rev);   // a position saved since this one stays pending
+    }
+    if (loaded) currentRev = rev;
+}
+
 void Cache_Task(void *parameter) {
     while (true) {
         if (sleeping) {
@@ -795,6 +1027,7 @@ void Cache_Task(void *parameter) {
             continue;
         }
         cacheBusy = true;
+        syncStep();
         // Only while nothing is decoding: a download writing the card starves the decoder's reads, and the
         // audio library gives a local file 2.5 s to produce its header.
         if (wantChapter >= 0 && SD_IsAvailable() && prefetchAllowed()) {
@@ -818,7 +1051,7 @@ void Cache_Task(void *parameter) {
         cacheBusy = false;
         // a download walks straight on (chapters already on the card take no time); prefetch, and a download
         // waiting for Wi-Fi, are lazier
-        bool walking = dlActive && !(dlAuto && !WiFi_IsConnected());
+        bool walking = dlActive && !(dlAuto && !Sidecar_KnownOnline());
         vTaskDelay(pdMS_TO_TICKS(walking ? 50 : 1000));
     }
 }
@@ -897,6 +1130,9 @@ bool AudioPlayer_DownloadBook(const Book& book, char* err, int errLen) {
         snprintf(err, errLen, "Too big for the card cache");
         return false;
     }
+    char dir[CACHE_PATH];
+    makeBookDir(book, dir);
+    saveBookFiles(dir, book, body);   // so it opens offline
     xSemaphoreTake(dlStartLock, portMAX_DELAY);
     if (dlActive && dlAuto) stopDownload("set aside");   // asked for by hand: the automatic one makes way
     if (dlActive) {   // another book was asked for in the meantime
@@ -991,7 +1227,24 @@ bool AudioPlayer_OpenBook(const Book& book) {
     bool ok = loadBook(book);
     xSemaphoreGive(bookLock);
     playFailed = false;
+    if (ok) {   // written only when it changes: opening the same book again costs no flash write
+        Book last;
+        if (!AudioPlayer_LastBook(&last) || memcmp(&last, &book, sizeof(Book))) {
+            Preferences p;
+            p.begin("player", false);
+            p.putBytes("lastBook", &book, sizeof(Book));
+            p.end();
+        }
+    }
     return ok;
+}
+
+bool AudioPlayer_LastBook(Book* out) {
+    Preferences p;
+    p.begin("player", true);
+    bool ok = p.getBytesLength("lastBook") == sizeof(Book) && p.getBytes("lastBook", out, sizeof(Book)) == sizeof(Book);
+    p.end();
+    return ok && out->id[0];
 }
 
 bool AudioPlayer_TakeFinished(Book* next, bool* hasNext) {
@@ -1202,6 +1455,7 @@ bool AudioPlayer_FormatCard() {
 bool AudioPlayer_Play() {
     isPlaying = false;
     if (!AudioPlayer_HasBook() || selectedChapter >= chapterCount) return false;
+    failReason = NULL;
     playIntent = true;
     playRequest = selectedChapter;   // the audio task runs playChapter
     playFailed = false;
@@ -1210,6 +1464,14 @@ bool AudioPlayer_Play() {
 
 bool AudioPlayer_PlayFailed() {
     return playFailed;
+}
+
+const char* AudioPlayer_FailReason() {
+    return playFailed ? failReason : NULL;
+}
+
+const char* AudioPlayer_OpenError() {
+    return openError;
 }
 
 void AudioPlayer_Stop() {

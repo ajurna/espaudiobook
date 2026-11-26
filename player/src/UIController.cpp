@@ -12,6 +12,7 @@
 #include "screens.h"
 #include "images.h"
 #include "WiFiManager.h"
+#include "Sidecar.h"
 #include "BAT_Driver.h"
 #include "Menu.h"
 #include "Screen.h"
@@ -299,7 +300,8 @@ void UIController_SetupEvents() {
 // Update the time display - time left in the chapter
 void UIController_UpdateTimeDisplay() {
     if (playError || AudioPlayer_PlayFailed()) {
-        lv_label_set_text(objects.label_playbacktime, "Error !!!");
+        const char* why = AudioPlayer_FailReason();   // "Offline": that chapter is not on the card
+        lv_label_set_text(objects.label_playbacktime, why ? why : "Error !!!");
     } else if (!AudioPlayer_HasBook()) {
         lv_label_set_text(objects.label_playbacktime, "--:--");
     } else {
@@ -527,9 +529,9 @@ static void UpdateClockDisplay() {
     // Use very short timeout to avoid blocking - NTP syncs in background
     if (!getLocalTime(&timeinfo, 10)) {
         // NTP not synced yet
-        if (!ntpSynced) {
+        if (!ntpSynced) {   // the clock is set from the internet; offline from boot it has nothing to show
             lv_label_set_text(objects.label_time, "--:--");
-            lv_label_set_text(objects.label_date, "Syncing...");
+            lv_label_set_text(objects.label_date, Sidecar_KnownOnline() || WiFi_IsConnected() ? "Syncing..." : "Offline");
         }
         return;
     }
