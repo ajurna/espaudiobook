@@ -172,7 +172,10 @@ UI: authors → collections → books → chapters → player, one roller plus f
 - Resume is exact for a file on the card; the `?from_ms=` path seeks by byte offset (6 bytes/ms, CBR)
   and skips the tag header, so it can be a few ms off — `find_sync` re-anchors to the next frame start.
 - Prefetching is not live during playback (single loop); upgrade path is a download task on core 0.
-- No battery on this board — USB-C only, backlight always on.
+- Battery: the board comes with or without a 3.7 V LiPo. The backlight dims after 30 s untouched and switches
+  off after 2 min (Settings > Display, kept in NVS); a touch wakes it and is not passed on to the UI, and LVGL
+  stops redrawing while it is dark. There is no USB-power detection (the ADC only reads battery voltage), so
+  "Never" is the setting for a board that lives on its cable.
 - BookOrbit's API is unofficial; if a route moves, only `sidecar.py` has to change.
 - License: GPL-3.0 for project code (`LICENSE`); `firmware/` drivers are vendored and keep their upstream
   licenses (`THIRD-PARTY-NOTICES.md`). Six of them carry no license notice at all, so they cannot be

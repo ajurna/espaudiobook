@@ -5,6 +5,7 @@
 #include "WiFiManager.h"
 #include "config.h"
 #include "Favourites.h"
+#include "Screen.h"
 #include <ArduinoJson.h>
 
 extern "C" {   // MenuIcons.c is C: without this the names would not link
@@ -21,6 +22,7 @@ LV_IMG_DECLARE(icon_star);
 //   T Settings  G Storage  I info (inert)  Z Format SD card (asks)  F format, confirmed  Q cancel (back)
 //   W Favourites  Y favourite on/off (on an options list)
 //   D download the book to the card (on an options list)  O the download in progress (opens its page)
+//   H Settings > Display  E dim after (tap cycles)  U screen off after (tap cycles)
 struct MenuItem {
     char k;
     char id[16];
@@ -40,7 +42,8 @@ enum ReqKind : uint8_t {
     R_SETTINGS, R_STORAGE, R_CONFIRM_FORMAT, R_FORMAT,
     R_FAVS, R_FAV,
     R_DOWNLOAD,   // start a whole-book download; answered by swapping the options for the progress page
-    R_PROGRESS    // the progress page: no rows, its widgets read the download's state every poll
+    R_PROGRESS,   // the progress page: no rows, its widgets read the download's state every poll
+    R_DISPLAY     // Settings > Display; target 'E' or 'U' first steps that timeout to its next choice
 };
 
 struct MenuReq {
@@ -340,7 +343,22 @@ static void run(const MenuReq& r) {
         int n = AudioPlayer_CardDelete(r.path);
         snprintf(workStatus, sizeof(workStatus), "Deleted %d chapters", n);
     } else if (r.kind == R_SETTINGS) {
+        addItem('H', LV_SYMBOL_IMAGE "  Display");
         addItem('G', LV_SYMBOL_SD_CARD "  Storage");
+    } else if (r.kind == R_DISPLAY) {
+        int dim = Screen_DimAfter(), off = Screen_OffAfter();
+        if (r.target == 'E') dim = Screen_NextDim(dim);
+        if (r.target == 'U') off = Screen_NextOff(off);
+        if (r.target) Screen_SetTimeouts(dim, off);   // NVS: here on the worker, not on the UI task
+        char line[64], v[16];
+        addItem('h', "When untouched");
+        Screen_FormatDelay(v, sizeof(v), dim);
+        snprintf(line, sizeof(line), "Dim after  %s", v);
+        addItem('E', line);
+        Screen_FormatDelay(v, sizeof(v), off);
+        snprintf(line, sizeof(line), "Screen off after  %s", v);
+        addItem('U', line);
+        snprintf(workStatus, sizeof(workStatus), "Tap to change. A touch wakes it");
     } else if (r.kind == R_STORAGE) {
         storagePage();
     } else if (r.kind == R_CONFIRM_FORMAT) {
@@ -503,6 +521,14 @@ static void rowCallback(lv_event_t* e) {
         }
         case 'T': push(make(R_SETTINGS, "Settings")); break;
         case 'G': push(make(R_STORAGE, "Storage")); break;
+        case 'H': push(make(R_DISPLAY, "Display")); break;
+        case 'E':
+        case 'U': {   // step one timeout; the page comes back with the new value (not pushed: same page)
+            MenuReq r = stack[depth - 1];
+            r.target = it.k;
+            request(r);
+            break;
+        }
         case 'Z': push(make(R_CONFIRM_FORMAT, "Format SD card")); break;
         case 'F': request(make(R_FORMAT, "")); break;   // answered by popping back to Storage
         case 'Q': goBack(); break;
@@ -848,6 +874,13 @@ void Menu_Init() {
 void Menu_Show() {
     if (depth > 0 && stack[depth - 1].kind == R_HOME) requestTop();   // Now playing may have changed
     lv_scr_load_anim(screen, LV_SCR_LOAD_ANIM_FADE_IN, 150, 0, false);
+}
+
+bool Menu_KeepsScreenOn() {
+    if (!progressShowing() || lv_scr_act() != screen) return false;
+    DownloadStatus st;
+    AudioPlayer_GetDownload(&st);
+    return st.active;
 }
 
 void Menu_ShowFinished(const char* title, const Book* next) {

@@ -10,3 +10,5 @@ void Menu_Init();
 void Menu_Show();   // switch to the menu screen; it keeps its place between visits
 // The book ended: a Finished screen with "Next: <title>" (when the series has one) and Library.
 void Menu_ShowFinished(const char* title, const Book* next);
+// True while the screen should not dim: the download progress page is up and the download is running.
+bool Menu_KeepsScreenOn();

@@ -14,6 +14,7 @@
 #include "WiFiManager.h"
 #include "BAT_Driver.h"
 #include "Menu.h"
+#include "Screen.h"
 #include <Preferences.h>
 #include <time.h>
 #include <sys/time.h> 
@@ -119,8 +120,9 @@ void UIController_Init() {
     // Set initial volume using audio object directly
     AudioPlayer_SetVolume(volume);
 
-    // Set initial brightness
+    // Set initial brightness; Screen owns the backlight from here (dims and switches it off when idle)
     Set_Backlight(currentBrightness);
+    Screen_Init(currentBrightness);
 
     // Initialize the audio player
     if (AudioPlayer_Init()) {
@@ -474,7 +476,7 @@ static void UI_BriVolArcCallback(lv_event_t *e) {
         // Update brightness
         currentBrightness = value;
         if (currentBrightness < MIN_BRIGHTNESS) currentBrightness = MIN_BRIGHTNESS;
-        Set_Backlight(currentBrightness);
+        Screen_SetBrightness(currentBrightness);
 
         // Update visual brightness arc
         lv_arc_set_value(objects.arc_brightness, currentBrightness);
