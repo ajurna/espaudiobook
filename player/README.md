@@ -18,8 +18,8 @@ clone and the junctions; the top-level README has the two commands that recreate
 
 ## Config (`src/config.h`)
 
-Copy `src/config.example.h` to `src/config.h` (git ignores it: Wi-Fi password and key). `WIFI_SSID`,
-`WIFI_PASSWORD`, `SIDECAR_HOST`, `SIDECAR_PORT` (plain http), `BOOKORBIT_API_KEY` (a BookOrbit 3.8 `bok_…`
+Copy `src/config.example.h` to `src/config.h` (git ignores it: Wi-Fi password and key). `WIFI_NETWORKS`
+(`{"ssid", "password"},` per network; an older `WIFI_SSID`/`WIFI_PASSWORD` pair still works), `SIDECAR_HOST`, `SIDECAR_PORT` (plain http), `BOOKORBIT_API_KEY` (a BookOrbit 3.8 `bok_…`
 key, read and write), `TIMEZONE_POSIX` (for the clock; e.g. `GMT0IST,M3.5.0/1,M10.5.0`), and the cache and
 save settings: `CACHE_ROOT`, `CACHE_INDEX`, `CACHE_CARD_PERCENT`, `SAVE_EVERY_SECONDS`, `BYTES_PER_MS`.
 
@@ -53,7 +53,8 @@ save settings: `CACHE_ROOT`, `CACHE_INDEX`, `CACHE_CARD_PERCENT`, `SAVE_EVERY_SE
 - `Favourites.*` - favourite authors, series and books, in NVS.
 - `Positions.*` - the device's copy of each book's position, in NVS: what a book resumes from offline, and
   what the cache task sends to BookOrbit once the sidecar answers again.
-- `WiFiManager.*`, `MenuIcons.c` - Wi-Fi connect/reconnect; the menu's row icons.
+- `WiFiManager.*`, `MenuIcons.c` - Wi-Fi: scans, joins the strongest known network in range, scans again when it
+  is lost (driver task, never blocking); the menu's row icons.
 
 ## On hardware, check these
 

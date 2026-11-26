@@ -1,130 +1,178 @@
 #include "WiFiManager.h"
-#include "esp_task_wdt.h"
 
-bool wifi_available = false;
-bool wifi_init_started = false;
-unsigned long last_reconnect_attempt = 0;
-const unsigned long reconnect_interval = 30000; // Try to reconnect every 30 seconds
+// Several networks: the device scans and joins the strongest one in WIFI_NETWORKS it can see, and scans again
+// when it loses it - home, a phone hotspot, somewhere else. Driven from the driver task (WiFi_Update every
+// 250 ms) and never blocking: the scan is asynchronous and a join gets a deadline. The sidecar address is the
+// same on every network; where it cannot be reached the player is simply offline (Sidecar_Online).
+//
+// config.h lists the networks as WIFI_NETWORKS ({"ssid", "password"}, ...). An older config.h with only
+// WIFI_SSID / WIFI_PASSWORD still works: that one network.
 
-// Non-blocking WiFi initialization - starts connection and returns immediately
+struct KnownNet {
+    const char* ssid;
+    const char* password;
+};
+
+static const KnownNet nets[] = {
+#ifdef WIFI_NETWORKS
+    WIFI_NETWORKS
+#else
+    {WIFI_SSID, WIFI_PASSWORD},
+#endif
+};
+static const int netCount = sizeof(nets) / sizeof(nets[0]);
+
+enum WiFiState { W_IDLE, W_SCANNING, W_JOINING, W_UP, W_WAIT };
+static WiFiState state = W_IDLE;
+static uint32_t stateAt = 0;
+static bool started = false;
+
+#define SCAN_LIMIT_MS 15000   // a scan that has not finished by then is abandoned
+#define JOIN_LIMIT_MS 12000   // a join that has not connected by then moves on to the next network seen
+#define RESCAN_MS 30000       // nothing known in range: look again after this (each scan costs power)
+
+// The known networks the last scan saw, strongest first: a join that fails moves on to the next.
+static int candidates[16];
+static int candidateCount = 0;
+static int candidateAt = 0;
+static const char* joining = "";   // the network being joined (WiFi.SSID() is empty until it connects)
+
+static void setState(WiFiState s) {
+    state = s;
+    stateAt = millis();
+}
+
+static void startScan() {
+    WiFi.scanDelete();
+    if (WiFi.scanNetworks(true, false) == WIFI_SCAN_FAILED) {   // async; hidden networks are not listed
+        Serial.println("wifi: scan could not start");
+        setState(W_WAIT);
+        return;
+    }
+    setState(W_SCANNING);
+}
+
+static void joinNext() {
+    while (candidateAt < candidateCount) {
+        const KnownNet& n = nets[candidates[candidateAt++]];
+        joining = n.ssid;
+        Serial.printf("wifi: joining %s\n", n.ssid);
+        WiFi.begin(n.ssid, n.password);
+        setState(W_JOINING);
+        return;
+    }
+    setState(W_WAIT);
+}
+
+// Which known networks the scan found, strongest first (a network seen on several access points counts at its
+// strongest).
+static void pickFromScan(int found) {
+    int best[sizeof(nets) / sizeof(nets[0])];
+    for (int k = 0; k < netCount; k++) best[k] = -1000;
+    for (int i = 0; i < found; i++) {
+        String ssid = WiFi.SSID(i);
+        for (int k = 0; k < netCount; k++) {
+            if (ssid == nets[k].ssid && WiFi.RSSI(i) > best[k]) best[k] = WiFi.RSSI(i);
+        }
+    }
+    WiFi.scanDelete();
+    candidateCount = candidateAt = 0;
+    while (candidateCount < (int)(sizeof(candidates) / sizeof(candidates[0]))) {
+        int pick = -1;
+        for (int k = 0; k < netCount; k++) {
+            bool taken = false;
+            for (int c = 0; c < candidateCount; c++) taken |= candidates[c] == k;
+            if (!taken && best[k] > -1000 && (pick < 0 || best[k] > best[pick])) pick = k;
+        }
+        if (pick < 0) break;
+        candidates[candidateCount++] = pick;
+    }
+    if (candidateCount) {
+        Serial.printf("wifi: %d of %d known networks in range, best %s (%d dBm)\n", candidateCount, netCount,
+                      nets[candidates[0]].ssid, best[candidates[0]]);
+    } else if (netCount == 1) {
+        // one network, not seen: it may be hidden (hidden networks are left out of scans), so try it anyway
+        candidates[candidateCount++] = 0;
+    } else {
+        Serial.printf("wifi: none of the %d known networks in range (%d seen)\n", netCount, found);
+    }
+    joinNext();
+}
+
 bool WiFi_Init() {
-    Serial.println("Starting WiFi (non-blocking)...");
-
-    // Set WiFi mode
+    Serial.printf("wifi: %d known network%s\n", netCount, netCount == 1 ? "" : "s");
     WiFi.mode(WIFI_STA);
-    WiFi.setAutoReconnect(true);
-
-    // Begin WiFi connection - this returns immediately
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-    wifi_init_started = true;
-
-    // Quick check - try for max 2 seconds during boot (non-critical)
-    unsigned long start_time = millis();
-    while (WiFi.status() != WL_CONNECTED && (millis() - start_time < 2000)) {
-        delay(100);
-        esp_task_wdt_reset(); // Feed watchdog
-    }
-
-    if (WiFi.status() == WL_CONNECTED) {
-        Serial.println("WiFi connected!");
-        Serial.print("IP: ");
-        Serial.println(WiFi.localIP());
-        wifi_available = true;
-        return true;
-    }
-
-    // Not connected yet - will continue in background
-    Serial.println("WiFi connecting in background...");
-    wifi_available = false;
-    return false; // Not an error - connection continues in background
+    WiFi.setAutoReconnect(false);   // a lost network may be gone for good (we moved): scan instead
+    started = true;
+    startScan();
+    return false;   // connects in the background; WiFi_IsConnected says when
 }
 
-// Check and update WiFi status (call periodically from task)
 void WiFi_Update() {
-    if (!wifi_init_started) return;
-
-    if (WiFi.status() == WL_CONNECTED && !wifi_available) {
-        Serial.println("WiFi connected!");
-        Serial.print("IP: ");
-        Serial.println(WiFi.localIP());
-        wifi_available = true;
-    } else if (WiFi.status() != WL_CONNECTED && wifi_available) {
-        Serial.println("WiFi disconnected");
-        wifi_available = false;
+    if (!started) return;
+    uint32_t age = millis() - stateAt;
+    if (WiFi.status() == WL_CONNECTED) {
+        if (state != W_UP) {
+            Serial.printf("wifi: connected to %s, IP %s, %d dBm\n", WiFi.SSID().c_str(),
+                          WiFi.localIP().toString().c_str(), WiFi.RSSI());
+            setState(W_UP);
+        }
+        return;
+    }
+    switch (state) {
+        case W_UP:
+            Serial.println("wifi: connection lost, scanning");
+            WiFi.disconnect(false);
+            startScan();
+            break;
+        case W_IDLE:
+            startScan();
+            break;
+        case W_SCANNING: {
+            int found = WiFi.scanComplete();
+            if (found == WIFI_SCAN_RUNNING) {
+                if (age > SCAN_LIMIT_MS) {
+                    Serial.println("wifi: scan took too long");
+                    WiFi.scanDelete();
+                    setState(W_WAIT);
+                }
+            } else if (found < 0) {
+                setState(W_WAIT);
+            } else {
+                pickFromScan(found);
+            }
+            break;
+        }
+        case W_JOINING:
+            if (age > JOIN_LIMIT_MS) {
+                Serial.printf("wifi: could not join %s (wrong password, or it went out of range)\n", joining);
+                WiFi.disconnect(false);
+                joinNext();
+            }
+            break;
+        case W_WAIT:
+            if (age > RESCAN_MS) startScan();
+            break;
     }
 }
 
-// Check if WiFi is currently connected
 bool WiFi_IsConnected() {
     return WiFi.status() == WL_CONNECTED;
 }
 
-// Non-blocking reconnect - just triggers reconnection
+// Kept for the driver task's once-a-minute check: WiFi_Update already scans and joins on its own.
 void WiFi_Reconnect() {
-    // Only attempt reconnection at intervals
-    if (millis() - last_reconnect_attempt < reconnect_interval) {
-        return;
-    }
-
-    last_reconnect_attempt = millis();
-
-    // Check if already connected
-    if (WiFi.status() == WL_CONNECTED) {
-        wifi_available = true;
-        return;
-    }
-
-    Serial.println("Triggering WiFi reconnect...");
-
-    // Disconnect and reconnect - non-blocking
-    WiFi.disconnect(false); // Don't erase credentials
-    WiFi.reconnect(); // This returns immediately
-
-    wifi_available = false;
 }
 
-// Print the current WiFi status
 void WiFi_PrintStatus() {
-    switch (WiFi.status()) {
-        case WL_CONNECTED:
-            Serial.println("WiFi: Connected");
-            Serial.print("IP: ");
-            Serial.println(WiFi.localIP());
-            Serial.print("RSSI: ");
-            Serial.println(WiFi.RSSI());
-            break;
-        case WL_NO_SHIELD:
-            Serial.println("WiFi: No shield");
-            break;
-        case WL_IDLE_STATUS:
-            Serial.println("WiFi: Idle");
-            break;
-        case WL_NO_SSID_AVAIL:
-            Serial.println("WiFi: No SSID available");
-            break;
-        case WL_SCAN_COMPLETED:
-            Serial.println("WiFi: Scan completed");
-            break;
-        case WL_CONNECT_FAILED:
-            Serial.println("WiFi: Connection failed");
-            break;
-        case WL_CONNECTION_LOST:
-            Serial.println("WiFi: Connection lost");
-            break;
-        case WL_DISCONNECTED:
-            Serial.println("WiFi: Disconnected");
-            break;
-        default:
-            Serial.println("WiFi: Unknown status");
-            break;
+    if (WiFi.status() == WL_CONNECTED) {
+        Serial.printf("wifi: %s, IP %s, %d dBm\n", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(),
+                      WiFi.RSSI());
+    } else {
+        Serial.printf("wifi: not connected (status %d)\n", (int)WiFi.status());
     }
 }
 
-// Get the WiFi signal strength (RSSI)
 int WiFi_GetRSSI() {
-    if (WiFi.status() == WL_CONNECTED) {
-        return WiFi.RSSI();
-    } else {
-        return -100; // Very low value to indicate no connection
-    }
+    return WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : -100;
 }

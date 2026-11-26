@@ -148,7 +148,8 @@ foreach ($n in 'lvgl','ESP32-audioI2S-master','Audio_ES8311','es8311') { New-Ite
 
 LVGL's `lv_conf.h` is the one in that tree (`lvgl/src/lv_conf.h`: 48 KB pool, 16-bit colour). Then copy
 `player/src/config.example.h` to `player/src/config.h` (git ignores it: Wi-Fi password and key) and fill in
-`WIFI_SSID`, `WIFI_PASSWORD`, `SIDECAR_HOST`, `SIDECAR_PORT`, `BOOKORBIT_API_KEY` and `TIMEZONE_POSIX`.
+`WIFI_NETWORKS` (one `{"ssid", "password"},` per network: it joins the strongest one in range, and scans again
+when it loses it), `SIDECAR_HOST`, `SIDECAR_PORT`, `BOOKORBIT_API_KEY` and `TIMEZONE_POSIX`.
 
 ```sh
 cd player

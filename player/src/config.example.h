@@ -2,10 +2,14 @@
 // the Wi-Fi, sidecar and key lines.
 #pragma once
 
-// WiFi
-#define WIFI_SSID "YOUR_WIFI_SSID"
-#define WIFI_PASSWORD "YOUR_WIFI_PASSWORD"
-#define WIFI_TIMEOUT 10000
+// Wi-Fi: every network the player may use, {"ssid", "password"}, one per line. It scans and joins the strongest
+// one in range, and scans again when it loses it. Hidden networks are not seen by the scan (with a single
+// network listed it is tried anyway). The sidecar address below is the same on all of them: on a network that
+// cannot reach it the player is offline and plays from the card.
+#define WIFI_NETWORKS \
+    {"YOUR_HOME_SSID", "YOUR_HOME_PASSWORD"}, \
+    {"YOUR_PHONE_HOTSPOT", "ITS_PASSWORD"},
+// (An older config.h with WIFI_SSID / WIFI_PASSWORD instead still works: that one network.)
 
 // Timezone
 #define TIMEZONE_POSIX "TM-Zone"
