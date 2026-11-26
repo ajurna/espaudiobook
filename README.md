@@ -103,6 +103,8 @@ GET  /books/{id}                        book + chapters [{assetId,title,startMs,
 GET  /books/{id}/state                  {assetId,positionMs,...} | null     positionMs in book time
 PUT  /state                             {"book","assetId","positionMs"}   book time; sidecar picks the file
 PUT  /books/{id}/finished               marks it read, answers the next book in the series
+PUT  /books/{id}/read-status            {"status":"read"|"unread"}; /series/read-status?author=&name= too
+POST /books/{id}/sessions               a listening session for BookOrbit's Reading log (see below)
 GET  /track?book=&chapter=&from_ms=     audio/mpeg, a whole chapter (or from from_ms, frame-aligned)
 GET  /prepare?book=&chapter=            transcode now, answer {"bytes"} - for streaming without a card
 GET  /healthz
@@ -221,6 +223,15 @@ SLPIN/SLPOUT, which the stock driver lacks).
 - **Progress** goes to BookOrbit through the sidecar every `SAVE_EVERY_SECONDS` (30) while playing, on pause,
   at the end of each chapter and when another book is opened: `chapter.startMs + elapsed`. The device keeps
   its own copy too (NVS, one record per book, with BookOrbit's revision of the position it replaced).
+
+- **Listening sessions** go to BookOrbit's Reading log the way its own player records them: one starts with
+  playback, counts only time actually played, carries on through a pause of up to 5 minutes, and closes after
+  that, when another book is opened, at the end of the book or before deep sleep (under 10 s is dropped). The
+  device queues it (NVS, 24 at most) and sends it when the sidecar answers, so sessions listened offline arrive
+  later with their own times. The sidecar posts it to the book's first file with a UUID derived from the
+  device's key (a resend is the same session), progress in percent of the book, `sessionType: "listen"`.
+  BookOrbit lists them under the book's Reading log with source "web" (it takes no other source from a
+  device like this one).
 
 ### Offline
 

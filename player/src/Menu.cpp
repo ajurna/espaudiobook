@@ -8,6 +8,7 @@
 #include "Screen.h"
 #include "Positions.h"
 #include <ArduinoJson.h>
+#include "PsramJson.h"
 
 extern "C" {   // MenuIcons.c is C: without this the names would not link
 LV_IMG_DECLARE(icon_author);
@@ -132,7 +133,7 @@ static void addBook(char k, const char* label, const Book& b, const char* path =
 static bool fetchList(const String& path, const MenuReq& r) {
     String body = Sidecar_Get(path.c_str());
     if (!body.length()) return false;
-    JsonDocument doc;
+    JsonDocument doc(PsramJson());
     if (deserializeJson(doc, body)) return false;
     if (r.offset > 0) addItem('V', LV_SYMBOL_UP "  Previous");
     for (JsonVariant it : doc["items"].as<JsonArray>()) {
@@ -279,7 +280,7 @@ static bool markRead(const MenuReq& r) {
     }
     int status = 0;
     String reply = Sidecar_Put(path.c_str(), read ? "{\"status\":\"read\"}" : "{\"status\":\"unread\"}", &status);
-    JsonDocument d;
+    JsonDocument d(PsramJson());
     if (!reply.length() || deserializeJson(d, reply) || !d["of"].is<int>()) {
         snprintf(workStatus, sizeof(workStatus), status == 0 ? "Offline - try again online" : "The sidecar said no (%d)",
                  status);

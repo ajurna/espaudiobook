@@ -13,6 +13,7 @@ bool Sidecar_KnownOnline();
 // caller can tell "try again later" from "the sidecar said no".
 String Sidecar_Get(const char* path, int* status = NULL);
 String Sidecar_Put(const char* path, const char* body, int* status = NULL);
+String Sidecar_Post(const char* path, const char* body, int* status = NULL);
 
 // Bytes on the card, because the audio library builds its own request line and cannot add a header.
 // cancel: polled between blocks; when it turns true the download stops and the partial file is removed.

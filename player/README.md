@@ -53,6 +53,8 @@ save settings: `CACHE_ROOT`, `CACHE_INDEX`, `CACHE_CARD_PERCENT`, `SAVE_EVERY_SE
 - `Favourites.*` - favourite authors, series and books, in NVS.
 - `Positions.*` - the device's copy of each book's position, in NVS: what a book resumes from offline, and
   what the cache task sends to BookOrbit once the sidecar answers again.
+- `Sessions.*` - listening sessions waiting to go to BookOrbit's Reading log, in NVS (the player opens, times
+  and closes them; the cache task sends them).
 - `WiFiManager.*`, `MenuIcons.c` - Wi-Fi: scans, joins the strongest known network in range, scans again when it
   is lost (driver task, never blocking); the menu's row icons.
 

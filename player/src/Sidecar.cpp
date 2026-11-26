@@ -33,8 +33,17 @@ static void setReach(int8_t r) {
 }
 
 static void noteResult(int code) {
-    if (code > 0) setReach(1);
-    else if (code == HTTPC_ERROR_CONNECTION_REFUSED || code == HTTPC_ERROR_NOT_CONNECTED) setReach(0);
+    if (code > 0) {
+        setReach(1);
+    } else if (code == HTTPC_ERROR_CONNECTION_REFUSED || code == HTTPC_ERROR_NOT_CONNECTED) {
+        // One failed connection is not proof: with internal RAM short the board cannot open a socket at all, and
+        // calling the sidecar gone for 15 s then stops playback as "Offline". The next call asks /healthz
+        // again; only that check failing counts as offline.
+        Serial.printf("sidecar: a request could not connect (%d), free internal RAM %u (largest %u): checking again\n",
+                      code, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+        reach = -1;
+    }
     // anything else (a read timeout on a slow transcode, a dropped stream) says nothing about reachability
 }
 
@@ -84,6 +93,21 @@ String Sidecar_Get(const char* path, int* status) {
     String body = http.getString();
     http.end();
     return body;
+}
+
+String Sidecar_Post(const char* path, const char* body, int* status) {
+    if (status) *status = 0;
+    if (!token.length() || !Sidecar_Online()) return "";
+    HTTPClient http;
+    begin(http, path);
+    http.addHeader("Content-Type", "application/json");
+    int code = http.POST(String(body));
+    noteResult(code);
+    if (status) *status = code > 0 ? code : 0;
+    String reply = code == 200 ? http.getString() : String();
+    if (code != 200) Serial.printf("sidecar POST %s: %d\n", path, code);
+    http.end();
+    return reply;
 }
 
 String Sidecar_Put(const char* path, const char* body, int* status) {

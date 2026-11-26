@@ -11,7 +11,10 @@
 #include "SD_Card.h"
 #include "WiFiManager.h"
 #include "Positions.h"
+#include "Sessions.h"
+#include <time.h>
 #include <ArduinoJson.h>
+#include "PsramJson.h"
 #include <Preferences.h>
 
 // Player state
@@ -395,7 +398,7 @@ static long positionMs() {
 }
 
 static int32_t replyRevision(const String& reply) {
-    JsonDocument d;
+    JsonDocument d(PsramJson());
     if (!reply.length() || deserializeJson(d, reply)) return -1;
     return d["revision"] | -1;
 }
@@ -424,6 +427,80 @@ static void SavePosition() {
 }
 
 static void autoDownload(int chapter);   // with the whole-book download, below
+
+// Listening sessions for BookOrbit's Reading log, the way its own player counts them: one opens when playback
+// starts, counts only the time actually played, survives a pause of up to 5 minutes, and closes after that,
+// when another book is opened, at the end of the book or before deep sleep. Under 10 s it is dropped. A closed
+// one is queued (Sessions, NVS) and the cache task sends it once the sidecar answers.
+#define SESSION_IDLE_MS (5UL * 60 * 1000)
+#define MIN_SESSION_MS 10000
+static struct {
+    bool open;
+    ListenSession s;
+    uint32_t listenedMs;
+    uint32_t lastTickAt;   // millis() of the last loop with the decoder running
+    uint32_t lastPosAt;
+} sess = {};
+static SemaphoreHandle_t sessLock = NULL;
+
+static uint32_t epochNow() {   // 0 until the clock has been set (NTP)
+    time_t t = time(NULL);
+    return t > 1700000000 ? (uint32_t)t : 0;
+}
+
+static void sessionCloseLocked(const char* why) {
+    if (!sess.open) return;
+    sess.open = false;
+    sess.s.seconds = sess.listenedMs / 1000;
+    if (sess.listenedMs < MIN_SESSION_MS) return;
+    Sess_Add(sess.s);
+    Serial.printf("session: book %s, %u s listened, %u -> %u ms, closed (%s)\n", sess.s.book,
+                  (unsigned)sess.s.seconds, (unsigned)sess.s.startMs, (unsigned)sess.s.endMs, why);
+}
+
+static void sessionClose(const char* why) {
+    if (!sessLock) return;
+    xSemaphoreTake(sessLock, portMAX_DELAY);
+    sessionCloseLocked(why);
+    xSemaphoreGive(sessLock);
+}
+
+// Audio task, every loop while the decoder runs.
+static void sessionTick() {
+    uint32_t now = millis();
+    xSemaphoreTake(sessLock, portMAX_DELAY);
+    if (sess.open && strcmp(sess.s.book, current.id)) sessionCloseLocked("another book");
+    if (sess.open && now - sess.lastTickAt > SESSION_IDLE_MS) sessionCloseLocked("paused over 5 min");
+    if (!sess.open) {
+        memset(&sess, 0, sizeof(sess));
+        sess.open = true;
+        snprintf(sess.s.book, sizeof(sess.s.book), "%s", current.id);
+        sess.s.key = esp_random();
+        sess.s.startedAt = epochNow();
+        long p = positionMs();
+        sess.s.startMs = sess.s.endMs = p > 0 ? (uint32_t)p : 0;
+    } else {
+        uint32_t d = now - sess.lastTickAt;
+        if (d < 1000) sess.listenedMs += d;   // a longer gap was a pause, not listening
+    }
+    sess.lastTickAt = now;
+    if (now - sess.lastPosAt >= 1000) {
+        sess.lastPosAt = now;
+        long p = positionMs();
+        if (p >= 0) sess.s.endMs = (uint32_t)p;
+        uint32_t e = epochNow();
+        if (e) {
+            sess.s.endedAt = e;
+            if (!sess.s.startedAt) sess.s.startedAt = e - sess.listenedMs / 1000;   // the clock came on mid-way
+        }
+    }
+    xSemaphoreGive(sessLock);
+}
+
+// Audio task while nothing plays: a session paused for 5 minutes ends at its last moment of play.
+static void sessionIdle() {
+    if (sess.open && millis() - sess.lastTickAt > SESSION_IDLE_MS) sessionClose("paused 5 min");
+}
 
 static bool playChapterOn(int chapter, uint32_t offsetSec) {
     if (!current.id[0] || chapter < 0 || chapter >= chapterCount) return false;
@@ -501,6 +578,7 @@ static bool prefetchAllowed() {
 
 static void finishBook() {
     playIntent = false;
+    sessionClose("end of the book");
     char path[48];
     snprintf(path, sizeof(path), "/books/%s/finished", current.id);
     int status = 0;
@@ -511,7 +589,7 @@ static void finishBook() {
     }
     finishedHasNext = false;
     if (reply.length()) {
-        JsonDocument d;
+        JsonDocument d(PsramJson());
         if (!deserializeJson(d, reply) && d["next"].is<JsonObject>()) {
             snprintf(finishedNext.id, sizeof(finishedNext.id), "%s", d["next"]["id"] | "");
             snprintf(finishedNext.title, sizeof(finishedNext.title), "%s", d["next"]["title"] | "");
@@ -554,8 +632,18 @@ static void saveBookFiles(const char* dir, const Book& book, const String& body)
 static String readChapterList(const char* dir) {
     if (!dir[0] || !SD_IsAvailable()) return "";
     File f = SD_MMC.open(chapterList(dir).c_str());
-    String body = f ? f.readString() : String();
-    if (f) f.close();
+    if (!f) return "";
+    // in one read into PSRAM: Stream::readString goes a character at a time, growing as it goes
+    size_t size = f.size();
+    char* buf = (char*)ps_malloc(size + 1);
+    String body;
+    if (buf) {
+        size_t got = f.read((uint8_t*)buf, size);
+        buf[got] = 0;
+        body = buf;
+        free(buf);
+    }
+    f.close();
     return body;
 }
 
@@ -615,25 +703,27 @@ static bool loadBook(const Book& book) {
         return false;
     }
 
-    JsonDocument doc;
-    if (deserializeJson(doc, body) || doc["chapters"].as<JsonArray>().size() == 0) {
-        snprintf(openError, sizeof(openError), "Could not open that book");
-        return false;
+    {   // the parsed list is gone before the card is written: the SD driver needs internal RAM for that
+        JsonDocument doc(PsramJson());
+        if (deserializeJson(doc, body) || doc["chapters"].as<JsonArray>().size() == 0) {
+            snprintf(openError, sizeof(openError), "Could not open that book");
+            return false;
+        }
+        current = book;
+        snprintf(bookDir, sizeof(bookDir), "%s", dir);
+        chapterCount = 0;
+        for (JsonVariant c : doc["chapters"].as<JsonArray>()) {
+            if (chapterCount >= MAX_CHAPTERS) break;
+            chapterStart[chapterCount] = c["startMs"].as<uint32_t>();
+            chapterDur[chapterCount] = c["durationMs"].as<uint32_t>();
+            snprintf(chapterAsset[chapterCount], 41, "%s", c["assetId"].as<const char*>());
+            snprintf(chapterLabel[chapterCount], 32, "%d %s", chapterCount + 1, c["title"].as<const char*>());
+            chapterOnCard[chapterCount] = true;
+            chapterCount++;
+        }
     }
     if (!offline && card) saveBookFiles(dir, book, body);
-
-    current = book;
-    snprintf(bookDir, sizeof(bookDir), "%s", dir);
-    chapterCount = 0;
-    for (JsonVariant c : doc["chapters"].as<JsonArray>()) {
-        if (chapterCount >= MAX_CHAPTERS) break;
-        chapterStart[chapterCount] = c["startMs"].as<uint32_t>();
-        chapterDur[chapterCount] = c["durationMs"].as<uint32_t>();
-        snprintf(chapterAsset[chapterCount], 41, "%s", c["assetId"].as<const char*>());
-        snprintf(chapterLabel[chapterCount], 32, "%d %s", chapterCount + 1, c["title"].as<const char*>());
-        chapterOnCard[chapterCount] = true;
-        chapterCount++;
-    }
+    body = String();   // its 10-50 KB, before the next request
 
     // Where it was left. Online, BookOrbit's position, unless the device holds a newer one it has not sent: that
     // stands if BookOrbit has not moved since (same revision) or it is further along; the sync sends it.
@@ -645,7 +735,7 @@ static bool loadBook(const Book& book) {
     if (!offline) {
         snprintf(path, sizeof(path), "/books/%s/state", book.id);
         String state = Sidecar_Get(path, &status);
-        JsonDocument sdoc;
+        JsonDocument sdoc(PsramJson());
         if (status == 200 && !deserializeJson(sdoc, state)) {   // "null" for a book never played
             haveServer = true;
             posMs = sdoc["positionMs"] | 0;
@@ -693,8 +783,10 @@ static bool loadBook(const Book& book) {
         }
         Serial.printf("book %s: offline, %d of %d chapters on the card\n", book.id, have, chapterCount);
     }
-    Serial.printf("book %s: %d chapters, resume chapter %d at %us\n", current.id, chapterCount,
-                  selectedChapter, (unsigned)resumeSec);
+    Serial.printf("book %s: %d chapters, resume chapter %d at %us (internal RAM %u free, largest %u)\n", current.id,
+                  chapterCount, selectedChapter, (unsigned)resumeSec,
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     return true;
 }
 
@@ -715,6 +807,8 @@ bool AudioPlayer_Init() {
 
     audio.setVolume(currentVolume);
     Pos_Init();
+    Sess_Init();
+    sessLock = xSemaphoreCreateMutex();
     cacheLock = xSemaphoreCreateMutex();
     bookLock = xSemaphoreCreateMutex();
     dlStartLock = xSemaphoreCreateMutex();
@@ -771,6 +865,7 @@ void AudioPlayer_Task(void *parameter) {
         }
         if (audio.isRunning()) {
             audio.loop();
+            sessionTick();
             wasPlaying = true;
             uint32_t at = AudioPlayer_GetElapsedTime();
             if (at > reachedSec) reachedSec = at;
@@ -804,6 +899,7 @@ void AudioPlayer_Task(void *parameter) {
             }
         } else if (!isPlaying) {
             wasPlaying = false;   // paused: a later play must not look like a chapter that ended
+            sessionIdle();
         }
 
         vTaskDelay(5); // Fast loop for smooth audio
@@ -975,7 +1071,7 @@ static void syncStep() {
     int status = 0;
     String state = Sidecar_Get(path, &status);
     if (status == 0) return;   // no answer: next time
-    JsonDocument sdoc;
+    JsonDocument sdoc(PsramJson());
     uint32_t serverMs = 0;
     int32_t serverRev = -1;
     if (status == 200 && !deserializeJson(sdoc, state)) {
@@ -1020,6 +1116,38 @@ static void syncStep() {
     if (loaded) currentRev = rev;
 }
 
+// Sends the oldest queued listening session, one every 5 s, once the sidecar answers. A 4xx is a session the
+// sidecar will not take (too short, a book with no audio file): dropped. A 5xx is BookOrbit having a bad
+// moment: tried again, five times.
+static void sessionSyncStep() {
+    static uint32_t lastTry = 0;
+    static uint32_t failedKey = 0;
+    static int failures = 0;
+    ListenSession s;
+    if (millis() - lastTry < 5000 || !Sess_Peek(&s)) return;
+    lastTry = millis();
+    if (!Sidecar_Online()) return;
+    char path[48], body[200];
+    snprintf(path, sizeof(path), "/books/%s/sessions", s.book);
+    snprintf(body, sizeof(body),
+             "{\"key\":\"%08lx\",\"startedAt\":%lu,\"endedAt\":%lu,\"durationSeconds\":%lu,\"startMs\":%lu,\"endMs\":%lu}",
+             (unsigned long)s.key, (unsigned long)s.startedAt, (unsigned long)s.endedAt, (unsigned long)s.seconds,
+             (unsigned long)s.startMs, (unsigned long)s.endMs);
+    int status = 0;
+    Sidecar_Post(path, body, &status);
+    if (status == 0) return;   // no answer: next time
+    if (status >= 500 && !(s.key == failedKey && ++failures >= 5)) {
+        if (s.key != failedKey) {
+            failedKey = s.key;
+            failures = 1;
+        }
+        return;
+    }
+    Sess_Drop(s.key);
+    Serial.printf("sync: session of book %s (%u s) %s (%d), %d left\n", s.book, (unsigned)s.seconds,
+                  status == 200 ? "sent" : "dropped", status, Sess_Count());
+}
+
 void Cache_Task(void *parameter) {
     while (true) {
         if (sleeping) {
@@ -1028,6 +1156,7 @@ void Cache_Task(void *parameter) {
         }
         cacheBusy = true;
         syncStep();
+        sessionSyncStep();
         // Only while nothing is decoding: a download writing the card starves the decoder's reads, and the
         // audio library gives a local file 2.5 s to produce its header.
         if (wantChapter >= 0 && SD_IsAvailable() && prefetchAllowed()) {
@@ -1113,7 +1242,7 @@ bool AudioPlayer_DownloadBook(const Book& book, char* err, int errLen) {
     char path[64];
     snprintf(path, sizeof(path), "/books/%s", book.id);
     String body = WiFi_IsConnected() ? Sidecar_Get(path) : String();
-    JsonDocument doc;
+    JsonDocument doc(PsramJson());
     if (!body.length() || deserializeJson(doc, body) || doc["chapters"].as<JsonArray>().size() == 0) {
         snprintf(err, errLen, WiFi_IsConnected() ? "Sidecar not reachable" : "Waiting for Wi-Fi");
         return false;
@@ -1185,6 +1314,7 @@ void AudioPlayer_CancelDownload() {
 void AudioPlayer_PrepareSleep() {
     sleeping = true;
     AudioPlayer_Stop();
+    sessionClose("going to sleep");
     wantChapter = -1;
     stopDownload("stopped for sleep");   // its partial chapter is dropped; playing the book starts it again
     prefetchCancel = true;
@@ -1214,6 +1344,7 @@ void AudioPlayer_GetDownload(DownloadStatus* out) {
 
 bool AudioPlayer_OpenBook(const Book& book) {
     long ms = isPlaying ? positionMs() : -1;
+    if (strcmp(book.id, current.id)) sessionClose("another book opened");
     audio.stopSong();
     isPlaying = false;
     playIntent = false;

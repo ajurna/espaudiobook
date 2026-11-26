@@ -28,6 +28,8 @@ is {"k": kind, "t": label, ...}: "h" header, "b" book (+id, author), "A" author 
   PUT  /books/{id}/read-status          <- {"status": "read"|"unread"} -> {"marked", "of", "ids"}; unread
                                            moves the position back to the start
   PUT  /series/read-status?author=&name= <- the same for every book of that series (as /menu/series lists it)
+  POST /books/{id}/sessions             <- {key, startedAt, endedAt, durationSeconds, startMs, endMs}: a listening
+                                           session for BookOrbit's Reading log -> {"posted", "sessionId"}
 
 Run: BOOKORBIT_URL=http://127.0.0.1:3000 python3 sidecar.py
 
@@ -57,7 +59,7 @@ import time
 import tomllib
 import unicodedata
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request as UrlRequest, urlopen
@@ -101,7 +103,8 @@ def api(path, method="GET", body=None, timeout=30, bearer=""):
         # and PUT comes back 400.
         req.add_header("content-type", "application/json")
     with urlopen(req, data, timeout=timeout) as r:
-        return json.load(r)
+        raw = r.read()
+        return json.loads(raw) if raw.strip() else None   # 204 / empty body (a session POST, a DELETE)
 
 
 def library(bearer):
@@ -243,6 +246,51 @@ def next_in_series(book_id, bearer):
     later = [b for b in lib if b["series"] == me["series"] and b["author"] == me["author"]
              and not series_key(b)[0] and series_key(b)[1] > series_key(me)[1]]
     return min(later, key=series_key) if later else None
+
+
+# Listening sessions, the way BookOrbit's own player records them (its Reading log): POST
+# books/files/{fileId}/sessions with a UUID, start and end, seconds listened, the book's progress at the end and
+# how far it moved (percent, 0-100), sessionType "listen". The device knows book times and its own session key;
+# the rest is filled in here.
+SESSION_NS = uuid.UUID("6f1c3c84-2c55-4a51-9a52-6e2f3f0b7c11")
+MIN_SESSION_SECONDS = 10   # BookOrbit's player drops anything shorter too
+
+
+def iso(dt):
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
+
+
+def post_session(book_id, s, bearer):
+    """s from the device: key (its own id for the session, so a resend is the same session), durationSeconds,
+    startMs / endMs (book time), startedAt / endedAt (epoch seconds; 0 when the device's clock was not set, then
+    it ends now). The session goes to the book's first file, which is the one BookOrbit's player opens."""
+    duration = int(s.get("durationSeconds") or 0)
+    if duration < MIN_SESSION_SECONDS:
+        return {"posted": False, "reason": f"shorter than {MIN_SESSION_SECONDS} s"}
+    m = api(f"audiobooks/{book_id}/manifest", bearer=bearer)
+    assets = sorted(m.get("assets") or [], key=lambda a: a.get("sequence") or 0)
+    if not assets or not assets[0].get("fileId"):
+        return fail(f"book {book_id} has no audio file to log a session against", 404)
+    total = m.get("totalDurationMs") or sum(a.get("durationMs") or 0 for a in assets)
+
+    def pct(ms):
+        return round(min(max(int(ms or 0), 0) / total * 100, 100), 4) if total else 0
+
+    ended = (datetime.fromtimestamp(int(s["endedAt"]), timezone.utc) if s.get("endedAt")
+             else datetime.now(timezone.utc))
+    started = (datetime.fromtimestamp(int(s["startedAt"]), timezone.utc) if s.get("startedAt")
+               else ended - timedelta(seconds=duration))
+    sid = str(uuid.uuid5(SESSION_NS, f"{book_id}:{s.get('key') or iso(started)}"))
+    api(f"books/files/{assets[0]['fileId']}/sessions", "POST", {
+        "sessionId": sid,
+        "startedAt": iso(started),
+        "endedAt": iso(ended),
+        "durationSeconds": duration,
+        "progressDelta": round(pct(s.get("endMs")) - pct(s.get("startMs")), 4),
+        "endProgress": pct(s.get("endMs")),
+        "sessionType": "listen",
+    }, bearer=bearer)
+    return {"posted": True, "sessionId": sid}
 
 
 def finish_book(book_id, bearer):
@@ -912,6 +960,11 @@ async def put_read_status(book_id: str, request: Request, b: str = Depends(beare
     if status not in READ_STATUSES:
         return fail(f"status must be one of {', '.join(READ_STATUSES)}", 400)
     return mark_books([book_id], status, b)
+
+
+@app.post("/books/{book_id}/sessions")
+async def post_session_route(book_id: str, request: Request, b: str = Depends(bearer)):
+    return post_session(book_id, await read_body(request), b)
 
 
 @app.put("/series/read-status")

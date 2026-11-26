@@ -518,6 +518,56 @@ def test_read_status():
     print("ok: mark read / unread for a book and a series (unread moves the position back first)")
 
 
+def test_sessions():
+    # a listening session from the device, posted the way BookOrbit's own player posts one
+    posts = []
+    manifest = {"totalDurationMs": 1000000, "assets": [{"assetId": "b", "fileId": 72, "sequence": 1, "durationMs": 400000},
+                                                        {"assetId": "a", "fileId": 71, "sequence": 0, "durationMs": 600000}]}
+
+    def fake(path, method="GET", body=None, timeout=30, bearer=""):
+        if path.endswith("/manifest"):
+            return manifest
+        if method == "POST":
+            posts.append((path, body))
+            return None   # BookOrbit answers a session with an empty body
+        raise AssertionError(path)
+
+    real_api, sidecar.api = sidecar.api, fake
+    s = {"key": "1a2b3c4d", "startedAt": 1764180000, "endedAt": 1764180900, "durationSeconds": 840,
+         "startMs": 100000, "endMs": 250000}
+    r = sidecar.post_session("9", s, "Bearer t")
+    assert r["posted"], r
+    path, body = posts[-1]
+    assert path == "books/files/71/sessions", "the first file by sequence, the one BookOrbit's player opens"
+    assert body["startedAt"] == "2025-11-26T18:00:00.000Z" and body["endedAt"] == "2025-11-26T18:15:00.000Z", body
+    assert body["durationSeconds"] == 840 and body["sessionType"] == "listen"
+    assert body["endProgress"] == 25.0 and body["progressDelta"] == 15.0, "percent of the book, 0-100"
+    sidecar.post_session("9", s, "Bearer t")
+    assert posts[-1][1]["sessionId"] == body["sessionId"], "a resend is the same session (BookOrbit keeps one)"
+    sidecar.post_session("9", {**s, "key": "ffff0000"}, "Bearer t")
+    assert posts[-1][1]["sessionId"] != body["sessionId"]
+
+    n = len(posts)
+    assert not sidecar.post_session("9", {**s, "durationSeconds": 9}, "Bearer t")["posted"] and len(posts) == n, \
+        "under 10 s is not a session"
+
+    sidecar.post_session("9", {**s, "startedAt": 0, "endedAt": 0}, "Bearer t")   # the device had no clock
+    b = posts[-1][1]
+    from datetime import datetime
+    ended = datetime.strptime(b["endedAt"], "%Y-%m-%dT%H:%M:%S.%fZ")
+    started = datetime.strptime(b["startedAt"], "%Y-%m-%dT%H:%M:%S.%fZ")
+    assert abs((datetime.utcnow() - ended).total_seconds()) < 5 and (ended - started).total_seconds() == 840
+
+    from fastapi.testclient import TestClient
+    c = TestClient(sidecar.app)
+    r = c.post("/books/9/sessions", json=s, headers={"authorization": "Bearer t"})
+    assert r.status_code == 200 and r.json()["posted"], r.text
+    manifest["assets"] = []
+    assert c.post("/books/9/sessions", json=s, headers={"authorization": "Bearer t"}).status_code == 404
+    sidecar.api = real_api
+    print("ok: listening sessions posted like BookOrbit's player (first file, percent, same id on resend)")
+
+
 if __name__ == "__main__":
     main()
     test_forwarding()
@@ -528,5 +578,6 @@ if __name__ == "__main__":
     test_state()
     test_menu()
     test_read_status()
+    test_sessions()
     test_clean()
     test_http()
