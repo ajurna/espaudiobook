@@ -276,6 +276,15 @@ def test_state():
     assert st["positionMs"] == 253567 and st["assetPositionMs"] == 60000, st
     sidecar.save_state("1317", "a0", 253567, "Bearer t")   # the device's own asset id is only a fallback
     assert put[-1]["assetId"] == "a2" and put[-1]["positionMs"] == 60000 and put[-1]["baseRevision"] == 5, put[-1]
+    # a position past the end (book 6841 got 1.4e9 ms from a broken decoder clock) or before the start is
+    # refused, not pinned to the last millisecond, which BookOrbit takes as finished
+    n = len(put)
+    book_end = sidecar.chapters_of(m)[-1]["endMs"]
+    for bad in (book_end + 60000, 1431655704, -1000):
+        r = sidecar.save_state("1317", "a0", bad, "Bearer t")
+        assert getattr(r, "status_code", 200) == 400 and len(put) == n, (bad, r)
+    sidecar.save_state("1317", "a0", book_end, "Bearer t")   # the very end itself is still a place
+    assert len(put) == n + 1
     sidecar.api = real_api
     print("ok: playback state converted between book time and (file, offset)")
 

@@ -392,6 +392,9 @@ def book_detail(book_id, bearer):
 # device thinks in book time - chapter.startMs + elapsed - like every chapter list it gets. For one file the two
 # are the same; for a book of many files they are converted here, through the same chapter map the device has.
 
+POSITION_SLACK_MS = 5000   # a save at the very end of the last chapter may land a little past it
+
+
 def to_asset_position(chapters, assets, position_ms):
     """Book time -> (assetId, offset into that file), or (None, position_ms) for a book with no chapters."""
     if not chapters:
@@ -429,7 +432,14 @@ def save_state(book_id, asset_id, position_ms, bearer):
     """position_ms is book time (the device's); BookOrbit is sent the file it falls in and the offset into it.
     The device's own assetId is only the fallback: the position says which file it is in."""
     m = api(f"audiobooks/{book_id}/manifest", bearer=bearer)
-    asset, offset = to_asset_position(chapters_of(m), m["assets"], position_ms)
+    chapters = chapters_of(m)
+    end = chapters[-1]["endMs"] if chapters else 0
+    # A position outside the book is a device bug (a decoder clock gone wrong), not a place to keep: saved as
+    # it was, to_asset_position would pin it to the last millisecond and BookOrbit would call the book done.
+    if position_ms < 0 or (end and position_ms > end + POSITION_SLACK_MS):
+        print(f"state: refused position {position_ms} ms for book {book_id} (book is {end} ms)")
+        return fail(f"positionMs {position_ms} is outside the book (0..{end})", 400)
+    asset, offset = to_asset_position(chapters, m["assets"], position_ms)
     current = api(f"audiobooks/{book_id}/playback-state", bearer=bearer) or {}
     # revision/operation fields are BookOrbit's, so fill them here
     return api(f"audiobooks/{book_id}/playback-state", "PUT", {

@@ -60,8 +60,14 @@ void Sidecar_DownloadTimes(uint32_t* net, uint32_t* card) {
 // SD driver in one multi-sector DMA write, where 2 KB chunks 10 bytes off a sector boundary (the old way) cost
 // a read-modify-write of a sector at both ends of every chunk. The block has to be internal DMA-capable RAM:
 // from PSRAM the SD driver bounces it through a one-sector buffer, one command per 512 bytes.
+// It must also leave internal DMA RAM to spare: the audio library reads the card into PSRAM, which the SD driver
+// bounces through internal RAM too, and with 8 KB taken here mid-chapter those reads failed ("sdmmc_read_sectors:
+// not enough mem"), as did this download's own writes. Smaller blocks unless a good margin is left.
+#define DMA_RESERVE 24576
 static uint8_t* allocBlock(int* size) {
+    size_t avail = heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
     for (int s = 8192; s >= 2048; s /= 2) {
+        if (s > 2048 && avail < (size_t)s + DMA_RESERVE) continue;
         uint8_t* b = (uint8_t*)heap_caps_malloc(s, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
         if (b) {
             *size = s;

@@ -23,6 +23,9 @@ static Book current = {};          // the book the player holds; id[0] == 0 unti
 static int selectedChapter = 0;
 static uint32_t resumeSec = 0;   // where the book was left off, inside its chapter
 static uint32_t seekSec = 0;     // where the chapter being played started
+// A card file is opened at a byte offset, and the audio library counts its clock from the file's start, so it
+// already includes seekSec; a stream starts at from_ms and the library counts from 0.
+static bool playFromCard = false;
 
 static uint32_t chapterStart[MAX_CHAPTERS];   // ms from the start of the book
 static uint32_t chapterDur[MAX_CHAPTERS];
@@ -364,7 +367,16 @@ static long framePos(const char* path, long approx) {
 
 static long positionMs() {
     if (!current.id[0] || selectedChapter >= chapterCount) return -1;
-    return (long)chapterStart[selectedChapter] + 1000L * AudioPlayer_GetElapsedTime();
+    uint32_t sec = AudioPlayer_GetElapsedTime();
+    uint32_t durSec = chapterDur[selectedChapter] / 1000;
+    // The library's clock can go wild (an unsigned subtraction in it wraps when a card read fails), and a
+    // position past the end is saved as the book finished. Inside the chapter or not at all.
+    if (sec > durSec + 5) {
+        Serial.printf("position: decoder says %u s into a %u s chapter, not saving it\n", (unsigned)sec, (unsigned)durSec);
+        return -1;
+    }
+    if (sec > durSec) sec = durSec;
+    return (long)chapterStart[selectedChapter] + 1000L * (long)sec;
 }
 
 static void putPosition(long ms) {
@@ -405,11 +417,13 @@ static bool playChapterOn(int chapter, uint32_t offsetSec) {
             free(probe);
             if (f) f.close();
         }
+        playFromCard = true;
         if (!audio.connecttoFS(SD_MMC, path, framePos(path, (long)offsetSec * 1000 * BYTES_PER_MS))) return false;
     } else {
         // Streaming (no card, or the card copy failed): the audio library only waits 2.5 s for the response
         // header, so a cold chapter has to be transcoded server-side first. After that the stream is instant.
         char api[128];
+        playFromCard = false;
         snprintf(api, sizeof(api), "/prepare?book=%s&chapter=%d", current.id, chapter);
         Sidecar_Get(api);
         char stream[256];
@@ -1228,7 +1242,11 @@ uint32_t AudioPlayer_GetTotalDuration() {
 }
 
 uint32_t AudioPlayer_GetElapsedTime() {
-    return seekSec + audio.getAudioCurrentTime();
+    uint32_t lib = audio.getAudioCurrentTime();
+    if (!playFromCard) return seekSec + lib;
+    // from the card the clock reads 0 until the first frames are decoded, then the file position (which
+    // includes the resume offset): adding seekSec counted the offset twice
+    return lib > seekSec ? lib : seekSec;
 }
 
 // For the display: the decoder's clock while playing; paused (its clock is reset by stopSong), where play
