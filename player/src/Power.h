@@ -1,7 +1,7 @@
 #pragma once
 #include "Arduino.h"
 
-// Deep sleep after a while paused and untouched (Settings > Display > Sleep when paused). A touch on the
+// Deep sleep after a while paused and untouched (Settings > Display and power > Sleep after). A touch on the
 // screen wakes it: the touch controller's interrupt line (GPIO4) is an RTC pin, so it can wake the chip from
 // deep sleep. Waking is a fresh boot back to the menu; the position was saved upstream when play paused.
 

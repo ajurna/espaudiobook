@@ -16,7 +16,7 @@ int Screen_DimAfter();
 int Screen_OffAfter();
 void Screen_SetTimeouts(int dimSec, int offSec);
 
-// The choices Settings > Display cycles through, and a label for one ("30 s", "2 min", "Never").
+// The choices Settings > Display and power cycles through, and a label for one ("30 s", "2 min", "Never").
 int Screen_NextDim(int dimSec);
 int Screen_NextOff(int offSec);
 // Deep sleep after this long paused (or idle) and untouched; 0 = never. Kept in NVS.

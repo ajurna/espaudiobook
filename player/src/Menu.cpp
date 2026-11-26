@@ -22,7 +22,7 @@ LV_IMG_DECLARE(icon_star);
 //   T Settings  G Storage  I info (inert)  Z Format SD card (asks)  F format, confirmed  Q cancel (back)
 //   W Favourites  Y favourite on/off (on an options list)
 //   D download the book to the card (on an options list)  O the download in progress (opens its page)
-//   H Settings > Display  E dim after (tap cycles)  U screen off after (tap cycles)  J sleep (tap cycles)
+//   H Settings > Display and power  E dim after (tap cycles)  U screen off after (tap cycles)  J sleep (tap cycles)
 struct MenuItem {
     char k;
     char id[16];
@@ -43,7 +43,7 @@ enum ReqKind : uint8_t {
     R_FAVS, R_FAV,
     R_DOWNLOAD,   // start a whole-book download; answered by swapping the options for the progress page
     R_PROGRESS,   // the progress page: no rows, its widgets read the download's state every poll
-    R_DISPLAY     // Settings > Display; target 'E', 'U' or 'J' first steps that timeout to its next choice
+    R_DISPLAY     // Settings > Display and power; target 'E', 'U' or 'J' first steps that timeout to its next choice
 };
 
 struct MenuReq {
@@ -343,7 +343,7 @@ static void run(const MenuReq& r) {
         int n = AudioPlayer_CardDelete(r.path);
         snprintf(workStatus, sizeof(workStatus), "Deleted %d chapters", n);
     } else if (r.kind == R_SETTINGS) {
-        addItem('H', LV_SYMBOL_IMAGE "  Display");
+        addItem('H', LV_SYMBOL_IMAGE "  Display and power");
         addItem('G', LV_SYMBOL_SD_CARD "  Storage");
     } else if (r.kind == R_DISPLAY) {
         int dim = Screen_DimAfter(), off = Screen_OffAfter();
@@ -527,7 +527,7 @@ static void rowCallback(lv_event_t* e) {
         }
         case 'T': push(make(R_SETTINGS, "Settings")); break;
         case 'G': push(make(R_STORAGE, "Storage")); break;
-        case 'H': push(make(R_DISPLAY, "Display")); break;
+        case 'H': push(make(R_DISPLAY, "Display and power")); break;
         case 'E':
         case 'U':
         case 'J': {   // step one timeout; the page comes back with the new value (not pushed: same page)
