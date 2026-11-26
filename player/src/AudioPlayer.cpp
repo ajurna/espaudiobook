@@ -68,8 +68,16 @@ static SemaphoreHandle_t cacheLock = NULL;   // one card download at a time: the
 static SemaphoreHandle_t bookLock = NULL;    // the chapter tables: playChapter reads them while OpenBook rewrites
 
 // The audio library reports what it is doing only through this hook.
+// The stream URL carries the API key (?token=, see Sidecar_StreamUrl): it is masked before it reaches the log.
 void audio_info(const char* info) {
-    Serial.printf("audio: %s\n", info);
+    const char* t = strstr(info, "token=");
+    if (!t) {
+        Serial.printf("audio: %s\n", info);
+        return;
+    }
+    const char* end = t + 6;
+    while (*end && *end != '&' && *end != '"' && *end != ' ') end++;
+    Serial.printf("audio: %.*stoken=***%s\n", (int)(t - info), info, end);
 }
 
 // Named by where the chapter starts in the book, not its number: the sidecar renumbers chapters when it

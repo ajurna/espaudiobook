@@ -290,6 +290,42 @@ def clock(ms):
     return f"{h}:{mins:02d}"
 
 
+SNAP_MS = 5000   # how far from a file's start or end a chapter edge is taken to be that edge (see remap_chapters)
+
+
+def remap_chapters(m):
+    """BookOrbit's chapters, each placed in the asset it overlaps most and snapped to that file's edges.
+
+    BookOrbit places a chapter in its asset with the assets' durations, which it rounds to whole seconds
+    (book 1317, one MP3 per part: "Part 01" is 19.513 s and its asset says 20000 ms). The rounding adds up
+    over a book's files, and a chapter that starts on a file boundary lands either at the very end of the
+    previous file (Part 02 at offset 19513 of the 20 s Part 01 file: 182 bytes of audio) or a little way into
+    the right one (Part 06 at offset 244). Its start and end are near-exact, the asset bounds are not, so the
+    asset is chosen by overlap and an edge within SNAP_MS of a file edge is that edge. toEnd: the chapter
+    runs to the end of its file, so it is cut without -t (a rounded length would clip or overrun it).
+
+    Chapters that start at the end of the book or later, or have no length, are dropped: 1317 lists its 32
+    parts twice, the second copy starting at the book's last millisecond and running on to twice its length -
+    audio that does not exist."""
+    assets = sorted(m.get("assets") or [], key=lambda a: a.get("sequence") or 0)
+    total = m.get("totalDurationMs") or sum(a.get("durationMs") or 0 for a in assets)
+    chapters = [{**c, "endMs": min(c["endMs"], total) if total else c["endMs"]} for c in m["chapters"]
+                if c["endMs"] > c["startMs"] and (not total or c["startMs"] < total - SNAP_MS)]
+    if len(assets) < 2 or not all(a.get("durationMs") for a in assets):
+        return chapters   # one file (an M4B): offsets are exact, there is nothing to re-place
+    bounds, t = [], 0
+    for a in assets:
+        bounds.append((a, t, t + a["durationMs"]))
+        t += a["durationMs"]
+    out = []
+    for c in chapters:
+        a, a0, a1 = max(bounds, key=lambda b: min(c["endMs"], b[2]) - max(c["startMs"], b[1]))
+        off = c["startMs"] - a0
+        out.append({**c, "assetId": a["assetId"], "assetOffsetMs": 0 if off <= SNAP_MS else off,
+                    "toEnd": a1 - c["endMs"] <= SNAP_MS})
+    return out
+
+
 def split_long(chapters):
     """BookOrbit's chapters, with any chapter over LONG_CHAPTER_MS cut into equal parts of at most PART_MS
     (book 6674: a 20 s "001" then one 11 h chapter, which would be a 239 MB file). A part's title leads
@@ -307,7 +343,8 @@ def split_long(chapters):
             start = c["startMs"] + off
             out.append({**c, "id": f"{c['id']}_{off // 1000}", "title": f"{clock(start)} {c['title']}",
                         "sequence": len(out), "assetOffsetMs": (c.get("assetOffsetMs") or 0) + off,
-                        "startMs": start, "endMs": start + min(step, span - off)})
+                        "startMs": start, "endMs": start + min(step, span - off),
+                        "toEnd": bool(c.get("toEnd")) and off + step >= span})   # only the last part
     return out
 
 
@@ -316,8 +353,9 @@ def chapters_of(m):
     1416: one 37 h M4B, chapters []). Without parts the device gets no chapter list, and a track request
     finds no chapter and transcodes the whole asset as one file. Same shape as BookOrbit's: sequence is the
     index the device asks for."""
-    if m["chapters"]:
-        return split_long(m["chapters"])
+    chapters = remap_chapters(m) if m["chapters"] else []
+    if chapters:
+        return split_long(chapters)
     parts, book_ms = [], 0
     for a in m["assets"]:
         # one asset: its length is the book's. Several with no durations: one part each, length unknown.
@@ -596,7 +634,9 @@ def ensure_track(book_id, asset_id, ch_idx, bearer):
     # named "_1" from before would be served for a different stretch of the book
     span = (ch["endMs"] - ch["startMs"]) if ch else 0
     offset = (ch or {}).get("assetOffsetMs") or 0
-    dst = cache_path(book_id, asset, f"{offset}+{span}" if ch else "all")
+    to_end = bool((ch or {}).get("toEnd"))
+    cut = 0 if to_end else span   # a chapter that ends with its file is cut to the file's real end
+    dst = cache_path(book_id, asset, f"{offset}+{span}{'e' if to_end else ''}" if ch else "all")
     if os.path.exists(dst):
         # The device only waits 2.5 s for the first byte, so a hit must not cost a cache walk or a DB write.
         with open(dst, "rb") as f:
@@ -614,7 +654,7 @@ def ensure_track(book_id, asset_id, ch_idx, bearer):
             if not os.path.exists(src):
                 fetch_source(book_id, asset_id, src, bearer)
         with lock_for(dst):
-            transcode(src, dst, offset, span)
+            transcode(src, dst, offset, cut)
             if not short_track(dst, span):
                 evict(dst)
                 add_entry(book_id, asset, ch["sequence"] if ch else 0, dst, bearer)

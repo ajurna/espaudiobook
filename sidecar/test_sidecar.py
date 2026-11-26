@@ -189,6 +189,50 @@ def test_parts():
     print(f"ok: a book with no chapters is split into {len(parts)} parts, an 11 h chapter into {len(ch) - 2}")
 
 
+def test_remap():
+    # 1317, one MP3 per part, as BookOrbit's manifest has it: asset durations rounded to the second, and each
+    # chapter placed by them - Part 02 at offset 19513 of the 20 s Part 01 file (182 bytes on the device)
+    durs = [20000, 174000, 447000, 831000, 3444000, 1757000]
+    assets = [{"assetId": f"a{i}", "sequence": i, "durationMs": d, "format": "mp3"} for i, d in enumerate(durs)]
+    starts = [0, 19513, 193567, 640470, 1471791, 4916244, 6673188]
+    placed = [("a0", 0), ("a0", 19513), ("a1", 173567), ("a2", 446470), ("a3", 830791), ("a5", 244)]
+    m = {"assets": assets, "chapters": [
+        {"id": f"c{i}", "title": f"Part {i + 1:02d}", "assetId": a, "sequence": i, "assetOffsetMs": off,
+         "startMs": starts[i], "endMs": starts[i + 1]} for i, (a, off) in enumerate(placed)]}
+    ch = sidecar.remap_chapters(m)
+    assert [c["assetId"] for c in ch] == ["a0", "a1", "a2", "a3", "a4", "a5"], [c["assetId"] for c in ch]
+    assert all(c["assetOffsetMs"] == 0 for c in ch), "a chapter on a file boundary starts at the file's start"
+    assert all(c["toEnd"] for c in ch), "and runs to the file's real end, not a rounded length"
+    # Part 05 (57 min) is still cut into parts, and only the last of them runs to the end of the file
+    parts = [c for c in sidecar.chapters_of(m) if c["assetId"] == "a4"]
+    assert len(parts) == 4 and [p["toEnd"] for p in parts] == [False, False, False, True], parts
+    assert parts[1]["assetOffsetMs"] == parts[1]["startMs"] - 1471791, "parts offset from the file start"
+
+    # chapters inside one file keep their offsets; a single-file book is left exactly as BookOrbit has it
+    two = {"assets": [{"assetId": "x", "sequence": 0, "durationMs": 600000},
+                      {"assetId": "y", "sequence": 1, "durationMs": 600000}],
+           "chapters": [{"id": "c0", "title": "A", "assetId": "x", "sequence": 0, "assetOffsetMs": 0,
+                         "startMs": 0, "endMs": 300000},
+                        {"id": "c1", "title": "B", "assetId": "x", "sequence": 1, "assetOffsetMs": 300000,
+                         "startMs": 300000, "endMs": 600000}]}
+    ch = sidecar.remap_chapters(two)
+    assert [(c["assetId"], c["assetOffsetMs"], c["toEnd"]) for c in ch] == [("x", 0, False), ("x", 300000, True)], ch
+    one = {"assets": [{"assetId": "x", "sequence": 0, "durationMs": 600000}], "chapters": two["chapters"]}
+    assert sidecar.remap_chapters(one) == one["chapters"], "one file: offsets are BookOrbit's own"
+
+    # 1317 lists its parts twice: the copy that starts at the book's end (and the zero-length last one) goes
+    dup = {**m, "totalDurationMs": sum(durs), "chapters": m["chapters"] + [
+        {"id": "d0", "title": "Part 01", "assetId": "a5", "sequence": 6, "assetOffsetMs": 1756996,
+         "startMs": sum(durs) - 4, "endMs": sum(durs) + 19509},
+        {"id": "d1", "title": "Part 02", "assetId": "a5", "sequence": 7, "assetOffsetMs": 1776509,
+         "startMs": sum(durs) + 19509, "endMs": sum(durs) + 19509}]}
+    ch = sidecar.remap_chapters(dup)
+    assert len(ch) == 6 and ch[-1]["title"] == "Part 06", [c["title"] for c in ch]
+    assert sidecar.chapters_of({**dup, "chapters": dup["chapters"][-2:]})[0]["id"] == "part_0", \
+        "nothing usable left: fixed-length parts, as for a book with no chapters"
+    print("ok: chapters re-placed by overlap and snapped to file edges (BookOrbit rounds asset durations)")
+
+
 def test_menu():
     # the device's menus: whole library paged out of books/query, grouped author -> series -> books
     def book(i, title, author, series=None, idx=None, fmt="m4b"):
@@ -373,6 +417,7 @@ if __name__ == "__main__":
     test_first_pass()
     test_short_source()
     test_parts()
+    test_remap()
     test_menu()
     test_clean()
     test_http()
