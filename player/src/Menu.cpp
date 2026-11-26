@@ -605,7 +605,15 @@ static void updateProgress() {
     lv_label_set_text(progressTitle, st.title);
     if (st.active) {
         int on = st.chaptersDone + 1 > st.chapters ? st.chapters : st.chaptersDone + 1;
-        lv_label_set_text_fmt(progressDetail, "Chapter %d of %d", on, st.chapters);
+        if (st.inFlight >= 0 && st.chapterBytes > 0) {   // a long chapter is a few % of the ring: show its own
+            lv_label_set_text_fmt(progressDetail, "Chapter %d of %d - %ld.%ld of %ld.%ld MB", on, st.chapters,
+                                  st.chapterBytes >> 20, ((st.chapterBytes & 0xFFFFF) * 10) >> 20,
+                                  st.chapterExpected >> 20, ((st.chapterExpected & 0xFFFFF) * 10) >> 20);
+        } else if (st.inFlight >= 0) {
+            lv_label_set_text_fmt(progressDetail, "Chapter %d of %d - preparing", on, st.chapters);
+        } else {
+            lv_label_set_text_fmt(progressDetail, "Chapter %d of %d", on, st.chapters);
+        }
         lv_label_set_text(progressButton, LV_SYMBOL_CLOSE "  Cancel");
     } else if (st.done) {
         lv_label_set_text_fmt(progressDetail, "All %d chapters on the card", st.chapters);

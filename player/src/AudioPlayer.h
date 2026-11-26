@@ -50,6 +50,8 @@ bool AudioPlayer_FormatCard();
 // Whole-book download to the card. The menu's worker asks (it fetches the chapter list, so it blocks on
 // HTTP); the cache task then fetches chapter after chapter, skipping what is already there and stepping
 // aside while a chapter starts playing. One book at a time. False, with why in err, when it cannot start.
+// The book being played is also downloaded on its own (from the next chapter, then round to the start, and
+// waiting out lost Wi-Fi); a download asked for here takes over from that one.
 bool AudioPlayer_DownloadBook(const Book& book, char* err, int errLen);
 void AudioPlayer_CancelDownload();   // safe from the UI task: it only raises flags
 struct DownloadStatus {
@@ -60,8 +62,13 @@ struct DownloadStatus {
     char message[64];
     int chaptersDone, chapters;
     float fraction;       // 0..1, by bytes (the sidecar's CBR makes a chapter's size known up front)
+    int inFlight;         // the chapter (0-based) coming in right now, -1 between chapters
+    long chapterBytes;    // of it, received so far (0: the sidecar is still preparing it)
+    long chapterExpected; // its size, from its length
 };
 void AudioPlayer_GetDownload(DownloadStatus* out);
+// Driver task: prints the download's state to the serial log now and then (see AudioPlayer.cpp).
+void AudioPlayer_DownloadHeartbeat();
 
 bool AudioPlayer_HasBook();
 // Once, after the last chapter ends and the sidecar has marked the book read: true, with the next book in

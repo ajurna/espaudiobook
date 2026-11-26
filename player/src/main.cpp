@@ -61,6 +61,9 @@ void Driver_Loop(void *parameter)
         // Update WiFi status (non-blocking check)
         WiFi_Update();
 
+        // Background download status to the serial log (the cache task is busy inside a chapter)
+        AudioPlayer_DownloadHeartbeat();
+
         // Periodically trigger reconnection if needed
         static uint32_t lastWifiCheck = 0;
         if (millis() - lastWifiCheck > 60000) { // Check every minute
@@ -226,7 +229,7 @@ void setup()
     xTaskCreatePinnedToCore(
         Driver_Loop,
         "DriverTask",
-        2048,
+        4096,       // 2 KB was tight once it printed the download heartbeat (printf formatting)
         NULL,
         1,          // Priority 1 (lower)
         &driver_task_handle,

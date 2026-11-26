@@ -49,6 +49,28 @@ String Sidecar_Put(const char* path, const char* body) {
 }
 
 // Save a whole chapter to the card. Returns the bytes written, 0 on failure.
+static volatile uint32_t netMs = 0, cardMs = 0;   // the download in flight: time waiting on each
+
+void Sidecar_DownloadTimes(uint32_t* net, uint32_t* card) {
+    *net = netMs;
+    *card = cardMs;
+}
+
+// The card is written in whole blocks at block-aligned offsets: FatFs then hands full sectors straight to the
+// SD driver in one multi-sector DMA write, where 2 KB chunks 10 bytes off a sector boundary (the old way) cost
+// a read-modify-write of a sector at both ends of every chunk. The block has to be internal DMA-capable RAM:
+// from PSRAM the SD driver bounces it through a one-sector buffer, one command per 512 bytes.
+static uint8_t* allocBlock(int* size) {
+    for (int s = 8192; s >= 2048; s /= 2) {
+        uint8_t* b = (uint8_t*)heap_caps_malloc(s, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+        if (b) {
+            *size = s;
+            return b;
+        }
+    }
+    return NULL;
+}
+
 long Sidecar_Download(const char* path, const char* saveTo, const volatile bool* cancel, volatile long* progress) {
     if (!WiFi_IsConnected() || !token.length() || !SD_IsAvailable()) return 0;
     File f = SD_MMC.open(saveTo, FILE_WRITE);
@@ -64,27 +86,31 @@ long Sidecar_Download(const char* path, const char* saveTo, const volatile bool*
     long expected = (code == 200) ? http.getSize() : 0;   // -1 if the server sent no Content-Length
     long received = 0, written = 0;
     bool ok = (code == 200);
+    netMs = cardMs = 0;
 
     // Copied by hand instead of writeToStream so an ID3v2 tag at the start is dropped: the audio library's
     // tag parser stalls on the chapter table an M4B source leaves in it. Heap, not stack: the audio task
     // calls this with ~3 KB of stack left.
-    uint8_t* buf = ok ? (uint8_t*)malloc(2048) : NULL;
-    if (ok && !buf) ok = false;
+    int blockSize = 0;
+    uint8_t* block = ok ? allocBlock(&blockSize) : NULL;
+    if (ok && !block) ok = false;
+    int fill = 0;   // bytes waiting in block
     if (ok) {
         WiFiClient* s = http.getStreamPtr();
         long skip = 0;
         uint8_t hdr[10];
+        uint32_t t = millis();
         if (s->readBytes(hdr, 10) != 10) ok = false;
-        else {
+        netMs += millis() - t;
+        if (ok) {
             received = 10;
             if (hdr[0] == 'I' && hdr[1] == 'D' && hdr[2] == '3') {
                 skip = ((long)(hdr[6] & 0x7f) << 21) | ((long)(hdr[7] & 0x7f) << 14) |
                        ((long)(hdr[8] & 0x7f) << 7) | (hdr[9] & 0x7f);
                 if (hdr[5] & 0x10) skip += 10;   // footer
-            } else if (f.write(hdr, 10) != 10) {
-                ok = false;
             } else {
-                written = 10;
+                memcpy(block, hdr, 10);   // into the block, so every card write stays aligned
+                fill = 10;
             }
         }
         while (ok && (expected < 0 || received < expected)) {
@@ -93,10 +119,13 @@ long Sidecar_Download(const char* path, const char* saveTo, const volatile bool*
                 ok = false;
                 break;
             }
-            long want = 2048;
+            long want = blockSize - fill;
+            if (want > 2048) want = 2048;   // in steps: progress and cancel stay live on a slow link
             if (expected >= 0 && expected - received < want) want = expected - received;
             if (skip > 0 && skip < want) want = skip;
-            int r = s->readBytes(buf, want);
+            t = millis();
+            int r = s->readBytes(block + fill, want);   // a skipped tag lands here too and is not kept
+            netMs += millis() - t;
             if (r <= 0) {
                 if (expected >= 0) ok = false;   // stalled or closed early: a short file is not a chapter
                 break;
@@ -107,11 +136,23 @@ long Sidecar_Download(const char* path, const char* saveTo, const volatile bool*
                 skip -= r;
                 continue;
             }
-            if (f.write(buf, r) != (size_t)r) ok = false;
-            else written += r;
+            fill += r;
+            if (fill == blockSize) {
+                t = millis();
+                if (f.write(block, fill) != (size_t)fill) ok = false;
+                else written += fill;
+                cardMs += millis() - t;
+                fill = 0;
+            }
+        }
+        if (ok && fill) {   // the tail
+            t = millis();
+            if (f.write(block, fill) != (size_t)fill) ok = false;
+            else written += fill;
+            cardMs += millis() - t;
         }
     }
-    free(buf);
+    free(block);
     http.end();
     f.close();
 
@@ -120,7 +161,9 @@ long Sidecar_Download(const char* path, const char* saveTo, const volatile bool*
         Serial.printf("sidecar download %s: %d (%ld of %ld bytes)\n", path, code, received, expected);
         return 0;
     }
-    Serial.printf("cached %s (%ld bytes%s)\n", saveTo, written, received > written ? ", ID3 tag dropped" : "");
+    Serial.printf("cached %s (%ld bytes%s; network %u s, card %u s, %d KB blocks)\n", saveTo, written,
+                  received > written ? ", ID3 tag dropped" : "", (unsigned)(netMs / 1000), (unsigned)(cardMs / 1000),
+                  blockSize / 1024);
     return written;
 }
 
