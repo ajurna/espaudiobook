@@ -2,21 +2,115 @@
 #include "config.h"
 #include "WiFiManager.h"
 #include <HTTPClient.h>
+#include <NetworkClientSecure.h>
 #include <ArduinoJson.h>
 #include <SD_Card.h>
+#include <optional>
+#include <mbedtls/platform.h>
 
 static String token = BOOKORBIT_API_KEY;   // bookorbit 3.8: the key is the whole credential, no login, no refresh
 
-static String url(const char* path) {
-    return String("http://") + String(SIDECAR_HOST) + ":" + String(SIDECAR_PORT) + path;
+// Where the sidecar is: SIDECAR_URL ("https://host" or "http://host:port"), or the older SIDECAR_HOST /
+// SIDECAR_PORT pair, which is plain http.
+#define STR_(x) #x
+#define STR(x) STR_(x)
+#ifdef SIDECAR_URL
+static const char BASE[] = SIDECAR_URL;
+#else
+static const char BASE[] = "http://" SIDECAR_HOST ":" STR(SIDECAR_PORT);
+#endif
+static const bool TLS = strncmp(BASE, "https://", 8) == 0;
+
+// The server certificate is checked against Mozilla's root CA list, which the core's prebuilt mbedTLS already
+// carries (IDF's default "full" bundle, ~69 KB of flash): any public CA works, and the host name is checked too.
+extern const uint8_t crtBundleStart[] asm("_binary_x509_crt_bundle_start");
+extern const uint8_t crtBundleEnd[] asm("_binary_x509_crt_bundle_end");
+
+bool Sidecar_IsSecure() { return TLS; }
+
+// The core's stop() zeroes the whole TLS context, the bundle hook and the handshake timeout with it, so a client
+// set up once checks nothing the next time it connects ("No CA Chain is set"). This one sets both again on
+// every connect. It adds no members, so it has the same size and layout as the class it extends.
+class TrustingClient : public NetworkClientSecure {
+public:
+    int connect(const char* host, uint16_t port, int32_t timeout) override {
+        setCACert(NULL);   // clears an earlier setInsecure(), which would otherwise win over the bundle
+        setCACertBundle(crtBundleStart, crtBundleEnd - crtBundleStart);
+        setHandshakeTimeout(10);   // s: a few round trips and some ECC, longer on a weak signal
+        return NetworkClientSecure::connect(host, port, timeout);
+    }
+};
+static_assert(sizeof(TrustingClient) == sizeof(NetworkClientSecure), "TrustingClient must add no members");
+
+void Sidecar_Trust(NetworkClientSecure& client) {
+    // Rebuilt in place as a TrustingClient: the audio library connects through a WiFiClient*, so the virtual
+    // connect() above is the one it calls. Done once at init, before the library has used the client.
+    client.~NetworkClientSecure();
+    new (&client) TrustingClient();
 }
 
-static void begin(HTTPClient& http, const char* path) {
-    http.begin(url(path));
-    http.setConnectTimeout(3000);   // a sidecar that is there connects at once; one that is not should fail fast
-    http.setTimeout(30000);   // /prepare can sit through a cold transcode
-    if (token.length()) http.addHeader("Authorization", "Bearer " + token);
+// mbedTLS takes ~16 KB for a connection's receive buffer plus handshake scratch, from internal RAM by default -
+// where ~30 KB is free while playing, so a second connection (a position save during a TLS stream) could not
+// open. PSRAM instead; internal RAM only if PSRAM is out. Decrypting a 48 kbps stream from PSRAM costs nothing.
+static void* tlsCalloc(size_t n, size_t size) {
+    return heap_caps_calloc_prefer(n, size, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+                                   MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
 }
+
+void Sidecar_Init() {
+    mbedtls_platform_set_calloc_free(tlsCalloc, heap_caps_free);
+    Serial.printf("sidecar: %s\n", BASE);
+}
+
+static String url(const char* path) {
+    String u(BASE);
+    if (u.endsWith("/") && path[0] == '/') path++;
+    return u + path;
+}
+
+// A TLS handshake is a few round trips and some ECC on top of the TCP connect, longer on a weak signal.
+#define CONNECT_MS (TLS ? 10000 : 3000)
+
+// The lowest free stack each task has had after a request, printed when it drops: the handshake runs on the
+// calling task's stack, so this is how to tell a stack size is too tight before it overflows.
+static void noteStack() {
+    static TaskHandle_t tasks[8];
+    static UBaseType_t lows[8];
+    TaskHandle_t me = xTaskGetCurrentTaskHandle();
+    UBaseType_t left = uxTaskGetStackHighWaterMark(NULL);
+    for (int i = 0; i < 8; i++) {
+        if (tasks[i] == me || !tasks[i]) {
+            if (!tasks[i] || left < lows[i]) Serial.printf("sidecar: %s stack low point %u bytes free\n",
+                                                           pcTaskGetName(NULL), (unsigned)left);
+            tasks[i] = me;
+            if (!lows[i] || left < lows[i]) lows[i] = left;
+            return;
+        }
+    }
+}
+
+// One request's connection. The client is declared before the HTTPClient so it outlives it: HTTPClient's
+// destructor still calls stop() on it.
+struct Conn {
+    NetworkClient plain;
+    std::optional<TrustingClient> tls;
+    HTTPClient http;
+    Conn(const char* path, uint32_t connectMs, uint16_t readMs, bool auth = true) {
+        if (TLS) {
+            tls.emplace();
+            http.begin(*tls, url(path));
+        } else {
+            http.begin(plain, url(path));
+        }
+        http.setConnectTimeout(connectMs);   // a sidecar that is there connects at once; one that is not should fail fast
+        http.setTimeout(readMs);
+        if (auth && token.length()) http.addHeader("Authorization", "Bearer " + token);
+    }
+    ~Conn() {
+        http.end();
+        if (TLS) noteStack();
+    }
+};
 
 // Reachability. Any answer at all (even a 404) means the sidecar is there; a connection that cannot be made
 // means it is not. A failure is believed for RETRY_MS, an answer for FRESH_MS; after that /healthz is asked.
@@ -59,12 +153,9 @@ bool Sidecar_Online() {
     if (xSemaphoreTake(probeLock, pdMS_TO_TICKS(3000)) != pdTRUE) return reach == 1;
     age = millis() - reachAt;   // another task may have just asked
     if (!(reach == 1 && age < FRESH_MS) && !(reach == 0 && age < RETRY_MS)) {
-        HTTPClient http;
-        http.begin(url("/healthz"));
-        http.setConnectTimeout(2000);
-        http.setTimeout(2000);
-        int code = http.GET();
-        http.end();
+        Conn c("/healthz", TLS ? 8000 : 2000, 3000, false);
+        int code = c.http.GET();
+        if (code != 200) Serial.printf("sidecar: /healthz %d (%s)\n", code, HTTPClient::errorToString(code).c_str());
         setReach(code == 200 ? 1 : 0);
     }
     bool up = reach == 1;
@@ -80,8 +171,8 @@ bool Sidecar_KnownOnline() {
 String Sidecar_Get(const char* path, int* status) {
     if (status) *status = 0;
     if (!token.length() || !Sidecar_Online()) return "";
-    HTTPClient http;
-    begin(http, path);
+    Conn c(path, CONNECT_MS, 30000);   // /prepare can sit through a cold transcode
+    HTTPClient& http = c.http;
     int code = http.GET();
     noteResult(code);
     if (status) *status = code > 0 ? code : 0;
@@ -98,8 +189,8 @@ String Sidecar_Get(const char* path, int* status) {
 String Sidecar_Post(const char* path, const char* body, int* status) {
     if (status) *status = 0;
     if (!token.length() || !Sidecar_Online()) return "";
-    HTTPClient http;
-    begin(http, path);
+    Conn c(path, CONNECT_MS, 30000);   // /prepare can sit through a cold transcode
+    HTTPClient& http = c.http;
     http.addHeader("Content-Type", "application/json");
     int code = http.POST(String(body));
     noteResult(code);
@@ -113,8 +204,8 @@ String Sidecar_Post(const char* path, const char* body, int* status) {
 String Sidecar_Put(const char* path, const char* body, int* status) {
     if (status) *status = 0;
     if (!token.length() || !Sidecar_Online()) return "";
-    HTTPClient http;
-    begin(http, path);
+    Conn c(path, CONNECT_MS, 30000);   // /prepare can sit through a cold transcode
+    HTTPClient& http = c.http;
     int code = http.PUT(String(body));
     noteResult(code);
     if (status) *status = code > 0 ? code : 0;
@@ -157,6 +248,34 @@ static uint8_t* allocBlock(int* size) {
     return NULL;
 }
 
+// Up to n bytes, as soon as any are there; 0 when none came within ms, the connection closed, or cancel turned
+// true. Not readBytes(): a TLS client's read() returns -1 whenever no decrypted data is ready yet - between two
+// 16 KB records - and readBytes() takes that as the end, so every download stopped after its first record.
+static int readSome(WiFiClient* s, uint8_t* buf, int n, uint32_t ms, const volatile bool* cancel) {
+    uint32_t t0 = millis();
+    while (!(cancel && *cancel)) {
+        int a = s->available();
+        if (a > 0) {
+            int r = s->read(buf, a < n ? a : n);
+            return r > 0 ? r : 0;
+        }
+        if (!s->connected() || millis() - t0 >= ms) return 0;
+        delay(5);
+    }
+    return 0;
+}
+
+static bool readAll(WiFiClient* s, uint8_t* buf, int n, uint32_t ms, const volatile bool* cancel) {
+    for (int got = 0; got < n;) {
+        int r = readSome(s, buf + got, n - got, ms, cancel);
+        if (r <= 0) return false;
+        got += r;
+    }
+    return true;
+}
+
+#define READ_MS 60000   // a cold chapter is a full transcode before the first byte
+
 long Sidecar_Download(const char* path, const char* saveTo, const volatile bool* cancel, volatile long* progress) {
     if (!token.length() || !SD_IsAvailable() || !Sidecar_Online()) return 0;
     File f = SD_MMC.open(saveTo, FILE_WRITE);
@@ -165,8 +284,8 @@ long Sidecar_Download(const char* path, const char* saveTo, const volatile bool*
         return 0;
     }
 
-    HTTPClient http;
-    begin(http, path);
+    Conn c(path, CONNECT_MS, 30000);   // /prepare can sit through a cold transcode
+    HTTPClient& http = c.http;
     http.setTimeout(60000);   // a cold chapter is a full transcode before the first byte
     int code = http.GET();
     noteResult(code);
@@ -187,7 +306,7 @@ long Sidecar_Download(const char* path, const char* saveTo, const volatile bool*
         long skip = 0;
         uint8_t hdr[10];
         uint32_t t = millis();
-        if (s->readBytes(hdr, 10) != 10) ok = false;
+        if (!readAll(s, hdr, 10, READ_MS, cancel)) ok = false;
         netMs += millis() - t;
         if (ok) {
             received = 10;
@@ -211,7 +330,7 @@ long Sidecar_Download(const char* path, const char* saveTo, const volatile bool*
             if (expected >= 0 && expected - received < want) want = expected - received;
             if (skip > 0 && skip < want) want = skip;
             t = millis();
-            int r = s->readBytes(block + fill, want);   // a skipped tag lands here too and is not kept
+            int r = readSome(s, block + fill, want, READ_MS, cancel);   // a skipped tag lands here too and is not kept
             netMs += millis() - t;
             if (r <= 0) {
                 if (expected >= 0) ok = false;   // stalled or closed early: a short file is not a chapter
@@ -272,6 +391,21 @@ String Sidecar_UrlEncode(const char* s) {
 // ?token= because the audio library cannot add a header; the sidecar puts the key back into a header
 // before it reaches BookOrbit, which ignores a key in its own query string.
 void Sidecar_StreamUrl(char* out, int n, const char* bookId, int chapter, int fromMs) {
-    snprintf(out, n, "http://%s:%d/track?book=%s&chapter=%d&from_ms=%d&token=%s",
-             SIDECAR_HOST, SIDECAR_PORT, bookId, chapter, fromMs, token.c_str());
+    char path[160];
+    snprintf(path, sizeof(path), "/track?book=%s&chapter=%d&from_ms=%d&token=%s", bookId, chapter, fromMs,
+             token.c_str());
+    snprintf(out, n, "%s", url(path).c_str());
+}
+
+// The core's hostByName() clears lwIP's DNS cache, without the TCP/IP core lock, the first time it runs after
+// the network changes (every new Wi-Fi join). Clearing fires the callbacks of lookups still pending, and when one
+// is SNTP's (pool.ntp.org, right after a join) it starts its next lookup from there, unlocked: lwIP asserts and
+// the board reboots. Linked in with -Wl,--wrap=dns_clear_cache (platformio.ini): the clear runs under the lock.
+#include <lwip/tcpip.h>
+#include <lwip/dns.h>
+extern "C" void __real_dns_clear_cache(void);
+extern "C" void __wrap_dns_clear_cache(void) {
+    LOCK_TCPIP_CORE();
+    __real_dns_clear_cache();
+    UNLOCK_TCPIP_CORE();
 }

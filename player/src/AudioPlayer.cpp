@@ -34,8 +34,9 @@ static bool playFromCard = false;
 
 static uint32_t chapterStart[MAX_CHAPTERS];   // ms from the start of the book
 static uint32_t chapterDur[MAX_CHAPTERS];
-static char chapterLabel[MAX_CHAPTERS][32];
-static char chapterAsset[MAX_CHAPTERS][41];   // asset ids are exactly 40 chars, +NUL
+// PSRAM (AudioPlayer_Init): 21 KB that internal RAM needs more - TLS hands hardware AES bounce buffers from it.
+static char (*chapterLabel)[32];
+static char (*chapterAsset)[41];   // asset ids are exactly 40 chars, +NUL
 static int chapterCount = 0;
 // Offline, a book is played from what the card holds: the chapter list saved with it (chapters.json) and the
 // chapters it has. The ones it lacks are marked in the roller and stop playback when reached.
@@ -790,8 +791,20 @@ static bool loadBook(const Book& book) {
     return true;
 }
 
+// The audio library keeps its TLS client private and calls setInsecure() on it. An explicit template
+// instantiation may name a private member (the standard exempts it from access checks), the one way to reach it
+// without patching the library: the stream then checks the certificate like every other request.
+WiFiClientSecure& audioTls(Audio& a);
+template <WiFiClientSecure Audio::*M> struct AudioTlsClient {
+    friend WiFiClientSecure& audioTls(Audio& a) { return a.*M; }
+};
+template struct AudioTlsClient<&Audio::clientsecure>;
+
 // Initialize the audio player
 bool AudioPlayer_Init() {
+    chapterLabel = (char (*)[32])ps_calloc(MAX_CHAPTERS, 32);
+    chapterAsset = (char (*)[41])ps_calloc(MAX_CHAPTERS, 41);
+    if (!chapterLabel || !chapterAsset) return false;
 #ifdef HARDWARE_V2
     // Audio_Init() set the codec from the 0-21 volume (10 -> register 119, about -36 dB) and nothing ever moved
     // it, on top of the slider's own software volume. The codec sits at 0 dB (register 0xBF, 0.5 dB steps) and
@@ -806,6 +819,10 @@ bool AudioPlayer_Init() {
     }
 
     audio.setVolume(currentVolume);
+    if (Sidecar_IsSecure()) {
+        Sidecar_Trust(audioTls(audio));
+        audio.setConnectionTimeout(3000, 10000);   // 2.7 s was for a handshake on a good signal
+    }
     Pos_Init();
     Sess_Init();
     sessLock = xSemaphoreCreateMutex();
@@ -825,7 +842,7 @@ bool AudioPlayer_Init() {
     BaseType_t taskCreated = xTaskCreatePinnedToCore(
         AudioPlayer_Task,
         "AudioTask",
-        12288,   // 8 KB left ~1.6 KB free once card paths grew to 160 bytes
+        16384,   // 8 KB left ~1.6 KB free once card paths grew to 160 bytes; TLS handshakes run here too
         NULL,
         3,
         &audioTaskHandle,
@@ -836,7 +853,7 @@ bool AudioPlayer_Init() {
         return false;
     }
 
-    xTaskCreatePinnedToCore(Cache_Task, "CacheTask", 8192, NULL, 2, &cacheTaskHandle, 1);
+    xTaskCreatePinnedToCore(Cache_Task, "CacheTask", 12288, NULL, 2, &cacheTaskHandle, 1);
 
     return true;
 }

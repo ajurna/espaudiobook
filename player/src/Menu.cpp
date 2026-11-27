@@ -956,7 +956,7 @@ void Menu_Init() {
     lv_obj_set_pos(statusLabel, 80, 312);
 
     lv_timer_create(poll, 100, NULL);
-    xTaskCreatePinnedToCore(Menu_Task, "MenuTask", 8192, NULL, 1, NULL, 0);
+    xTaskCreatePinnedToCore(Menu_Task, "MenuTask", 12288, NULL, 1, NULL, 0);
 
     push(make(R_HOME, "Library"));
 }

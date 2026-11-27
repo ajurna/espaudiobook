@@ -17,6 +17,7 @@
 #include "UIController.h"
 #include "AudioPlayer.h"
 #include "Power.h"
+#include "Sidecar.h"
 
 // Flag to track SD card status
 bool sd_card_available = false;
@@ -140,6 +141,7 @@ void setup()
 
     Serial.println("Boot starting...");
     Power_Init();   // before the amp and backlight pins are driven: deep sleep left them held low
+    Sidecar_Init(); // before any TLS connection: mbedTLS allocates from PSRAM from here on
 
     // Configure watchdog timer - increased timeout for boot phase
     esp_task_wdt_config_t wdt_config = {

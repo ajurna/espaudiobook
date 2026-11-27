@@ -26,8 +26,10 @@
 #define MAX_BRIGHTNESS 100
 
 // Sidecar (BookOrbit). The player only ever talks to the sidecar, not to BookOrbit.
-#define SIDECAR_HOST "192.168.1.10"
-#define SIDECAR_PORT 8090
+// https (a reverse proxy in front of the sidecar, with a certificate from any public CA) is what works away
+// from home; the certificate and host name are checked. Plain http ("http://192.168.1.10:8090") also works,
+// but sends the key in the clear. No trailing path. (An older SIDECAR_HOST / SIDECAR_PORT pair is plain http.)
+#define SIDECAR_URL "https://sidecar.example.org"
 #define BOOKORBIT_API_KEY "bok_your_key"   // BookOrbit 3.8: Settings > You > API keys, read and write, not narrowed - a key with no permissions cannot fetch chapter files or write state
 
 // Cached chapters: /cache/<bookId>/<chapter>.mp3 plus an insert-order manifest

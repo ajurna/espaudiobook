@@ -3,6 +3,14 @@
 
 // The only door to BookOrbit: the device has no BookOrbit client, everything goes through the sidecar.
 
+class NetworkClientSecure;
+// Once, early in setup: moves mbedTLS's buffers to PSRAM. The sidecar is SIDECAR_URL (http or https).
+void Sidecar_Init();
+bool Sidecar_IsSecure();
+// Makes a TLS client check the server certificate (Mozilla's root CAs, and the host name) on every connect: the
+// audio library's own stream client is set up insecure. Rebuilds the client, so call it before it is first used.
+void Sidecar_Trust(NetworkClientSecure& client);
+
 // Offline is no Wi-Fi, or Wi-Fi with no sidecar behind it (a phone hotspot, a network away from home). Every
 // request below checks this first, so nothing waits out a 30 s timeout when the sidecar cannot answer.
 // It may probe /healthz (2 s at most), so call it from a worker task, not the UI task.

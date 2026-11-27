@@ -123,10 +123,11 @@ JSON calls send it as `Authorization: Bearer`. The audio stream sends it as `?to
 ESP32-audioI2S builds its own request line; the sidecar moves it back into a header (BookOrbit ignores a key
 in its own query string). Things to know:
 
-- The player speaks **plain HTTP** to `SIDECAR_HOST:SIDECAR_PORT` - it has no TLS client - so on the LAN the
-  key crosses in the clear. A TLS proxy in front only protects clients that come in through it. For such a
-  proxy, turn access logging off for `/track` (the key is in the URL) and use `proxy_buffering off` with a
-  long `proxy_read_timeout`.
+- The player talks to `SIDECAR_URL`. With `https://` (a TLS proxy such as nginx in front of the sidecar, with a
+  certificate from any public CA) the key is encrypted on the wire and the player checks the certificate and
+  host name against Mozilla's root CA list (built into the Arduino core). That is also what makes it work away
+  from home. With `http://` the key crosses the network in the clear. On the proxy, turn access logging off
+  for `/track` (the key is in the URL) and use `proxy_buffering off` with a long `proxy_read_timeout`.
 - `BOOKORBIT_API_KEY` is compiled into the firmware as text: anyone holding the device can use it. Revoke it
   in BookOrbit if the device goes missing - another reason for a key per device. The player's serial log
   shows the stream URL with `token=***`.
@@ -151,7 +152,8 @@ foreach ($n in 'lvgl','ESP32-audioI2S-master','Audio_ES8311','es8311') { New-Ite
 LVGL's `lv_conf.h` is the one in that tree (`lvgl/src/lv_conf.h`: 48 KB pool, 16-bit colour). Then copy
 `player/src/config.example.h` to `player/src/config.h` (git ignores it: Wi-Fi password and key) and fill in
 `WIFI_NETWORKS` (one `{"ssid", "password"},` per network: it joins the strongest one in range, and scans again
-when it loses it), `SIDECAR_HOST`, `SIDECAR_PORT`, `BOOKORBIT_API_KEY` and `TIMEZONE_POSIX`.
+when it loses it), `SIDECAR_URL` (`https://…` through a proxy, or `http://host:port`), `BOOKORBIT_API_KEY`
+and `TIMEZONE_POSIX`.
 
 ```sh
 cd player

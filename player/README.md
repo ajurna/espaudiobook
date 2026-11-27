@@ -19,7 +19,8 @@ clone and the junctions; the top-level README has the two commands that recreate
 ## Config (`src/config.h`)
 
 Copy `src/config.example.h` to `src/config.h` (git ignores it: Wi-Fi password and key). `WIFI_NETWORKS`
-(`{"ssid", "password"},` per network; an older `WIFI_SSID`/`WIFI_PASSWORD` pair still works), `SIDECAR_HOST`, `SIDECAR_PORT` (plain http), `BOOKORBIT_API_KEY` (a BookOrbit 3.8 `bok_…`
+(`{"ssid", "password"},` per network; an older `WIFI_SSID`/`WIFI_PASSWORD` pair still works), `SIDECAR_URL` (`https://host` - certificate and host name checked against Mozilla's root CAs - or
+`http://host:port`; an older `SIDECAR_HOST`/`SIDECAR_PORT` pair is plain http), `BOOKORBIT_API_KEY` (a BookOrbit 3.8 `bok_…`
 key, read and write), `TIMEZONE_POSIX` (for the clock; e.g. `GMT0IST,M3.5.0/1,M10.5.0`), and the cache and
 save settings: `CACHE_ROOT`, `CACHE_INDEX`, `CACHE_CARD_PERCENT`, `SAVE_EVERY_SECONDS`, `BYTES_PER_MS`.
 
@@ -39,7 +40,7 @@ save settings: `CACHE_ROOT`, `CACHE_INDEX`, `CACHE_CARD_PERCENT`, `SAVE_EVERY_SE
 - `AudioPlayer.*` - the open book's chapters and position, playback, the card cache
   (`/cache/<author>/<series or Books>/<title>/<startMs>.mp3`, `book.txt`, `index.txt`), "On this card", Storage
   stats, format, and the whole-book download (asked for, or automatic while playing).
-- `Sidecar.*` - HTTP to the sidecar: GET/PUT with the key as a Bearer header, and download-to-card with an ID3
+- `Sidecar.*` - HTTP or HTTPS to the sidecar: GET/PUT with the key as a Bearer header, and download-to-card with an ID3
   tag dropped and progress reported; the stream URL carries the key as `?token=`. `Sidecar_Online()` says whether
   the sidecar can be reached (a 2 s `/healthz` check, remembered for a minute), and every request checks it.
 - `Menu.*` - the library screen: pages (home, authors, series, books, On this card, Favourites, Settings),
@@ -63,5 +64,12 @@ save settings: `CACHE_ROOT`, `CACHE_INDEX`, `CACHE_CARD_PERCENT`, `SAVE_EVERY_SE
 - SD contention: the decoder reads the card while a download writes it. Downloads wait until a chapter is 8 s
   in and stop when one starts; dropouts during a download would mean that is not enough.
 - Limits: `MAX_CHAPTERS` (300) per book, 30 rows a menu page, `MAX_CACHED` (4000) chapters in the card index.
-- Internal heap is tight (~30 KB free while playing). The card index, menu lists and roller text are in
-  PSRAM; the chapter tables (open book and download) are static arrays in internal RAM.
+- Internal heap is tight (~25 KB free while playing). The card index, menu lists, roller text, the open
+  book's chapter labels and asset ids, and mbedTLS's buffers are in PSRAM. Hardware AES still needs small
+  internal bounce buffers for each TLS record, and fails ("esp-aes: Failed to allocate memory") when internal
+  RAM runs out.
+- TLS: the handshake runs on the calling task's stack. Each task's lowest point is logged
+  (`sidecar: MenuTask stack low point …`); about 6 KB was left of 12-16 KB.
+- Two core workarounds in `Sidecar.cpp`: `TrustingClient` sets the CA bundle again on every connect (the core's
+  `stop()` wipes it), and `-Wl,--wrap=dns_clear_cache` makes the core's DNS cache clear take the lwIP lock
+  (without it, joining a network while SNTP was resolving crashed the board).
