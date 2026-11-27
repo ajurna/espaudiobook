@@ -5,7 +5,7 @@ Two parts, one narrow seam between them:
 | part | what it is |
 |---|---|
 | `sidecar/` | Python (FastAPI + ffmpeg). The **only** code that knows BookOrbit routes: a proxy that turns any BookOrbit audiobook into chapter-sized MP3s, plus the library menus the device shows. |
-| `player/` | PlatformIO firmware: LVGL 8 touch UI on the 1.85" round screen, MP3 playback from the TF card or streamed, the whole book cached to the card while you listen, progress saved back to BookOrbit. |
+| `player/` | PlatformIO firmware: LVGL 8 touch UI on the 1.85" round screen, MP3 playback from the TF card (it does not stream), the whole book cached to the card while you listen, progress saved back to BookOrbit. |
 
 Board: Waveshare **ESP32-S3-Touch-LCD-1.85C V2** (ST77916 360×360, CST816 touch, ES8311 codec + NS4150B amp),
 with or without the 3.7 V LiPo.
@@ -106,7 +106,7 @@ PUT  /books/{id}/finished               marks it read, answers the next book in 
 PUT  /books/{id}/read-status            {"status":"read"|"unread"}; /series/read-status?author=&name= too
 POST /books/{id}/sessions               a listening session for BookOrbit's Reading log (see below)
 GET  /track?book=&chapter=&from_ms=     audio/mpeg, a whole chapter (or from from_ms, frame-aligned)
-GET  /prepare?book=&chapter=            transcode now, answer {"bytes"} - for streaming without a card
+GET  /prepare?book=&chapter=            transcode now, answer {"bytes"} (the player no longer uses it)
 GET  /healthz
 ```
 
@@ -119,18 +119,18 @@ Give the device its own key, Access **Read and write**, permissions not narrowed
 read chapter files or write state, and a read-only key answers 403 `API_KEY_READ_ONLY`. Keys expire, and
 `GET /api/v1/auth/me` says what one can do.
 
-JSON calls send it as `Authorization: Bearer`. The audio stream sends it as `?token=`, because
-ESP32-audioI2S builds its own request line; the sidecar moves it back into a header (BookOrbit ignores a key
-in its own query string). Things to know:
+The player sends it as `Authorization: Bearer` on every request, chapter downloads included. The sidecar
+also takes it as `?token=` and moves it back into a header (BookOrbit ignores a key in its own query string);
+the player used that for streaming, which it no longer does. Things to know:
 
 - The player talks to `SIDECAR_URL`. With `https://` (a TLS proxy such as nginx in front of the sidecar, with a
   certificate from any public CA) the key is encrypted on the wire and the player checks the certificate and
   host name against Mozilla's root CA list (built into the Arduino core). That is also what makes it work away
-  from home. With `http://` the key crosses the network in the clear. On the proxy, turn access logging off
-  for `/track` (the key is in the URL) and use `proxy_buffering off` with a long `proxy_read_timeout`.
+  from home. With `http://` the key crosses the network in the clear. On the proxy, use
+  `proxy_buffering off` with a long `proxy_read_timeout` (a cold chapter is a transcode before the first
+  byte).
 - `BOOKORBIT_API_KEY` is compiled into the firmware as text: anyone holding the device can use it. Revoke it
-  in BookOrbit if the device goes missing - another reason for a key per device. The player's serial log
-  shows the stream URL with `token=***`.
+  in BookOrbit if the device goes missing - another reason for a key per device.
 - The sidecar cannot tell the device from any other holder of the key, and with no credential it answers 401
   and forwards nothing.
 
@@ -205,9 +205,10 @@ SLPIN/SLPOUT, which the stock driver lacks).
 
 - **Picking a track.** The chapter on the card is played with `connecttoFS`, seeking by bytes (6/ms) and
   re-anchoring on an MP3 frame. Not on the card: it is downloaded in full first (the sidecar's content-length
-  is checked, and a file under half the chapter's size is not kept), then played from the card. With no card
-  the player asks `/prepare` (the audio library gives a stream only 2.5 s for its header, and a cold chapter
-  takes longer to transcode) and streams `/track?from_ms=`.
+  is checked, and a file under half the chapter's size is not kept), then played from the card. There is no
+  streaming: with no card nothing plays ("No card"), and offline only chapters already on the card play. A
+  stream held a second TLS connection open for a whole chapter on a board with ~25 KB of internal RAM, and
+  dropped out with the signal.
 - **The whole book comes down while you listen.** Playing a book starts a download of the rest of it, from the
   next chapter to the end and then round to the start, chapter by chapter in the cache task. It waits out a
   lost network and carries on when Wi-Fi is back. It never overlaps the start of a chapter: card writes starve
@@ -258,7 +259,6 @@ every request checks it first, so nothing waits out a timeout.
 
 - Offline, only chapters on the card play, and a book downloaded before the chapter list was kept with it
   needs one online open first.
-- Resume from a stream (no card) seeks by byte offset and can be a few ms off; from the card it is exact.
 - No USB-power detection: the ADC only reads battery voltage. The battery percentage is a straight line from
   3.0 to 4.2 V, which a LiPo's curve is not.
 - BookOrbit's API is unofficial; if a route moves, only `sidecar.py` has to change.

@@ -28,9 +28,6 @@ static Book current = {};          // the book the player holds; id[0] == 0 unti
 static int selectedChapter = 0;
 static uint32_t resumeSec = 0;   // where the book was left off, inside its chapter
 static uint32_t seekSec = 0;     // where the chapter being played started
-// A card file is opened at a byte offset, and the audio library counts its clock from the file's start, so it
-// already includes seekSec; a stream starts at from_ms and the library counts from 0.
-static bool playFromCard = false;
 
 static uint32_t chapterStart[MAX_CHAPTERS];   // ms from the start of the book
 static uint32_t chapterDur[MAX_CHAPTERS];
@@ -87,16 +84,8 @@ static SemaphoreHandle_t bookLock = NULL;    // the chapter tables: playChapter 
 static SemaphoreHandle_t dlStartLock = NULL; // starting a whole-book download: the worker and the audio task both can
 
 // The audio library reports what it is doing only through this hook.
-// The stream URL carries the API key (?token=, see Sidecar_StreamUrl): it is masked before it reaches the log.
 void audio_info(const char* info) {
-    const char* t = strstr(info, "token=");
-    if (!t) {
-        Serial.printf("audio: %s\n", info);
-        return;
-    }
-    const char* end = t + 6;
-    while (*end && *end != '&' && *end != '"' && *end != ' ') end++;
-    Serial.printf("audio: %.*stoken=***%s\n", (int)(t - info), info, end);
+    Serial.printf("audio: %s\n", info);
 }
 
 // Named by where the chapter starts in the book, not its number: the sidecar renumbers chapters when it
@@ -318,7 +307,7 @@ static bool cacheChapterLocked(const char* dir, const Book& book, int chapter, u
 // telling a real chapter from a stub the sidecar cut past the end of its source.
 static bool cacheChapter(const char* dir, const Book& book, int chapter, uint32_t startMs, uint32_t durMs,
                          const volatile bool* cancel = NULL, volatile long* progress = NULL) {
-    if (!dir[0] || !book.id[0] || chapter < 0 || !cacheCap) return false;   // no card, or no PSRAM for the index: stream
+    if (!dir[0] || !book.id[0] || chapter < 0 || !cacheCap) return false;   // no card, or no PSRAM for the index
     xSemaphoreTake(cacheLock, portMAX_DELAY);
     bool ok = cacheChapterLocked(dir, book, chapter, startMs, durMs, cancel, progress);
     xSemaphoreGive(cacheLock);
@@ -527,23 +516,14 @@ static bool playChapterOn(int chapter, uint32_t offsetSec) {
             free(probe);
             if (f) f.close();
         }
-        playFromCard = true;
         if (!audio.connecttoFS(SD_MMC, path, framePos(path, (long)offsetSec * 1000 * BYTES_PER_MS))) return false;
-    } else if (!Sidecar_Online()) {
-        Serial.printf("play: chapter %d is not on the card and the sidecar is offline\n", chapter + 1);
-        failReason = "Offline";
-        return false;
     } else {
-        // Streaming (no card, or the card copy failed): the audio library only waits 2.5 s for the response
-        // header, so a cold chapter has to be transcoded server-side first. After that the stream is instant.
-        char api[128];
-        playFromCard = false;
-        snprintf(api, sizeof(api), "/prepare?book=%s&chapter=%d", current.id, chapter);
-        Sidecar_Get(api);
-        char stream[256];
-        Sidecar_StreamUrl(stream, sizeof(stream), current.id, chapter, offsetSec * 1000);
-        Serial.printf("play book %s chapter %d\n", current.id, chapter);
-        if (!audio.connecttohost(stream)) { Serial.println("connecttohost failed"); return false; }
+        // Only ever from the card: no streaming. A stream held a second TLS connection and the decoder's input
+        // open for the whole chapter, on a board with ~25 KB of internal RAM, and dropped out with the signal;
+        // a chapter on the card plays through anything.
+        failReason = !SD_IsAvailable() ? "No card" : !Sidecar_Online() ? "Offline" : "Failed";
+        Serial.printf("play: chapter %d is not on the card (%s)\n", chapter + 1, failReason);
+        return false;
     }
 
     isPlaying = true;
@@ -791,15 +771,6 @@ static bool loadBook(const Book& book) {
     return true;
 }
 
-// The audio library keeps its TLS client private and calls setInsecure() on it. An explicit template
-// instantiation may name a private member (the standard exempts it from access checks), the one way to reach it
-// without patching the library: the stream then checks the certificate like every other request.
-WiFiClientSecure& audioTls(Audio& a);
-template <WiFiClientSecure Audio::*M> struct AudioTlsClient {
-    friend WiFiClientSecure& audioTls(Audio& a) { return a.*M; }
-};
-template struct AudioTlsClient<&Audio::clientsecure>;
-
 // Initialize the audio player
 bool AudioPlayer_Init() {
     chapterLabel = (char (*)[32])ps_calloc(MAX_CHAPTERS, 32);
@@ -819,10 +790,6 @@ bool AudioPlayer_Init() {
     }
 
     audio.setVolume(currentVolume);
-    if (Sidecar_IsSecure()) {
-        Sidecar_Trust(audioTls(audio));
-        audio.setConnectionTimeout(3000, 10000);   // 2.7 s was for a handshake on a good signal
-    }
     Pos_Init();
     Sess_Init();
     sessLock = xSemaphoreCreateMutex();
@@ -892,8 +859,8 @@ void AudioPlayer_Task(void *parameter) {
             }
         } else if (wasPlaying && isPlaying) {
             wasPlaying = false;
-            // Only a chapter heard to its end moves on. A stream that dies (header timeout, sidecar error)
-            // also stops the decoder, and advancing then skips through the book and saves each skip upstream.
+            // Only a chapter heard to its end moves on. A decoder that stops early (a bad file, a card read
+            // error) would otherwise skip through the book and save each skip upstream.
             if (reachedSec + 5 < AudioPlayer_GetTotalDuration()) {
                 Serial.printf("chapter %d stopped at %us of %us, not advancing\n", selectedChapter,
                               (unsigned)reachedSec, (unsigned)AudioPlayer_GetTotalDuration());
@@ -1681,7 +1648,6 @@ uint32_t AudioPlayer_GetTotalDuration() {
 
 uint32_t AudioPlayer_GetElapsedTime() {
     uint32_t lib = audio.getAudioCurrentTime();
-    if (!playFromCard) return seekSec + lib;
     // from the card the clock reads 0 until the first frames are decoded, then the file position (which
     // includes the resume offset): adding seekSec counted the offset twice
     return lib > seekSec ? lib : seekSec;

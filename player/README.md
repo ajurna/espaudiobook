@@ -2,7 +2,7 @@
 
 Audiobook player for the Waveshare ESP32-S3-Touch-LCD-1.85C (V2: ES8311 codec). Started as a copy of
 nishad2m8's `WS-1.85C/01-Music & Internet Radio Player/Player-PIO` with the radio dropped; it now browses
-BookOrbit through the sidecar, plays chapters from the card or streamed, and keeps the book on the card.
+BookOrbit through the sidecar, plays chapters from the card (downloading each first; it does not stream), and keeps the book on the card.
 Setup, libraries and the build are in the [top-level README](../README.md#2-player); this file is the map of
 the code.
 
@@ -41,7 +41,7 @@ save settings: `CACHE_ROOT`, `CACHE_INDEX`, `CACHE_CARD_PERCENT`, `SAVE_EVERY_SE
   (`/cache/<author>/<series or Books>/<title>/<startMs>.mp3`, `book.txt`, `index.txt`), "On this card", Storage
   stats, format, and the whole-book download (asked for, or automatic while playing).
 - `Sidecar.*` - HTTP or HTTPS to the sidecar: GET/PUT with the key as a Bearer header, and download-to-card with an ID3
-  tag dropped and progress reported; the stream URL carries the key as `?token=`. `Sidecar_Online()` says whether
+  tag dropped and progress reported. `Sidecar_Online()` says whether
   the sidecar can be reached (a 2 s `/healthz` check, remembered for a minute), and every request checks it.
 - `Menu.*` - the library screen: pages (home, authors, series, books, On this card, Favourites, Settings),
   long-press options, the download progress page, the Finished screen.

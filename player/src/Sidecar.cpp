@@ -26,11 +26,9 @@ static const bool TLS = strncmp(BASE, "https://", 8) == 0;
 extern const uint8_t crtBundleStart[] asm("_binary_x509_crt_bundle_start");
 extern const uint8_t crtBundleEnd[] asm("_binary_x509_crt_bundle_end");
 
-bool Sidecar_IsSecure() { return TLS; }
-
 // The core's stop() zeroes the whole TLS context, the bundle hook and the handshake timeout with it, so a client
-// set up once checks nothing the next time it connects ("No CA Chain is set"). This one sets both again on
-// every connect. It adds no members, so it has the same size and layout as the class it extends.
+// set up once checks nothing the next time it connects ("No CA Chain is set"). This one sets both on every
+// connect.
 class TrustingClient : public NetworkClientSecure {
 public:
     int connect(const char* host, uint16_t port, int32_t timeout) override {
@@ -40,14 +38,6 @@ public:
         return NetworkClientSecure::connect(host, port, timeout);
     }
 };
-static_assert(sizeof(TrustingClient) == sizeof(NetworkClientSecure), "TrustingClient must add no members");
-
-void Sidecar_Trust(NetworkClientSecure& client) {
-    // Rebuilt in place as a TrustingClient: the audio library connects through a WiFiClient*, so the virtual
-    // connect() above is the one it calls. Done once at init, before the library has used the client.
-    client.~NetworkClientSecure();
-    new (&client) TrustingClient();
-}
 
 // mbedTLS takes ~16 KB for a connection's receive buffer plus handshake scratch, from internal RAM by default -
 // where ~30 KB is free while playing, so a second connection (a position save during a TLS stream) could not
@@ -171,7 +161,7 @@ bool Sidecar_KnownOnline() {
 String Sidecar_Get(const char* path, int* status) {
     if (status) *status = 0;
     if (!token.length() || !Sidecar_Online()) return "";
-    Conn c(path, CONNECT_MS, 30000);   // /prepare can sit through a cold transcode
+    Conn c(path, CONNECT_MS, 30000);
     HTTPClient& http = c.http;
     int code = http.GET();
     noteResult(code);
@@ -189,7 +179,7 @@ String Sidecar_Get(const char* path, int* status) {
 String Sidecar_Post(const char* path, const char* body, int* status) {
     if (status) *status = 0;
     if (!token.length() || !Sidecar_Online()) return "";
-    Conn c(path, CONNECT_MS, 30000);   // /prepare can sit through a cold transcode
+    Conn c(path, CONNECT_MS, 30000);
     HTTPClient& http = c.http;
     http.addHeader("Content-Type", "application/json");
     int code = http.POST(String(body));
@@ -204,7 +194,7 @@ String Sidecar_Post(const char* path, const char* body, int* status) {
 String Sidecar_Put(const char* path, const char* body, int* status) {
     if (status) *status = 0;
     if (!token.length() || !Sidecar_Online()) return "";
-    Conn c(path, CONNECT_MS, 30000);   // /prepare can sit through a cold transcode
+    Conn c(path, CONNECT_MS, 30000);
     HTTPClient& http = c.http;
     int code = http.PUT(String(body));
     noteResult(code);
@@ -284,9 +274,8 @@ long Sidecar_Download(const char* path, const char* saveTo, const volatile bool*
         return 0;
     }
 
-    Conn c(path, CONNECT_MS, 30000);   // /prepare can sit through a cold transcode
+    Conn c(path, CONNECT_MS, READ_MS);
     HTTPClient& http = c.http;
-    http.setTimeout(60000);   // a cold chapter is a full transcode before the first byte
     int code = http.GET();
     noteResult(code);
     long expected = (code == 200) ? http.getSize() : 0;   // -1 if the server sent no Content-Length
@@ -386,15 +375,6 @@ String Sidecar_UrlEncode(const char* s) {
         }
     }
     return out;
-}
-
-// ?token= because the audio library cannot add a header; the sidecar puts the key back into a header
-// before it reaches BookOrbit, which ignores a key in its own query string.
-void Sidecar_StreamUrl(char* out, int n, const char* bookId, int chapter, int fromMs) {
-    char path[160];
-    snprintf(path, sizeof(path), "/track?book=%s&chapter=%d&from_ms=%d&token=%s", bookId, chapter, fromMs,
-             token.c_str());
-    snprintf(out, n, "%s", url(path).c_str());
 }
 
 // The core's hostByName() clears lwIP's DNS cache, without the TCP/IP core lock, the first time it runs after

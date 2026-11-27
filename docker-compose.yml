@@ -5,8 +5,7 @@ name: espaudiobook
 # Standalone (sidecar only): set BOOKORBIT_URL to the host BookOrbit is on, e.g. http://127.0.0.1:3000.
 # The sidecar holds NO credential: the ESP32 sends its BookOrbit API key on every request, so the
 # sidecar can only act while the device is asking. The player speaks https to a TLS proxy in front of this
-# (or plain http on a LAN), and the key rides in the URL for the audio stream - turn the proxy's access log
-# off for /track.
+# (or plain http on a LAN), with the key in a header.
 services:
   sidecar:
     image: ajurna/espaudiobook-sidecar:0.1.24
