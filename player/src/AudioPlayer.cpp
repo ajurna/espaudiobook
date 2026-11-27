@@ -1298,6 +1298,13 @@ void AudioPlayer_CancelDownload() {
 void AudioPlayer_PrepareSleep() {
     sleeping = true;
     AudioPlayer_Stop();
+    // The pause hands its position to the audio task to send, which sleep may not wait for: kept on the device
+    // now, as pending, so the sync sends it after the wake.
+    long ms = saveRequestMs;
+    if (ms >= 0 && current.id[0]) {
+        saveRequestMs = -1;
+        Pos_Save(current.id, (uint32_t)ms, currentRev, true);
+    }
     sessionClose("going to sleep");
     wantChapter = -1;
     stopDownload("stopped for sleep");   // its partial chapter is dropped; playing the book starts it again

@@ -10,6 +10,7 @@
 
 #include "LVGL_Driver.h"
 #include "BAT_Driver.h"
+#include "Battery.h"
 #include "SD_Card.h"
 #include "WiFiManager.h"
 
@@ -61,7 +62,7 @@ void Driver_Loop(void *parameter)
         if (Power_SleepRequested()) Power_Sleep();
 
         // Regular system tasks
-        BAT_Get_Volts();
+        Battery_Update();
 
         // Update WiFi status (non-blocking check)
         WiFi_Update();

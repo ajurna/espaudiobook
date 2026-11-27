@@ -5,6 +5,7 @@
 #include "Power.h"
 #include <lvgl.h>
 #include <Preferences.h>
+#include "Battery.h"
 
 enum ScreenState { AWAKE, DIMMED, OFF };
 
@@ -90,7 +91,9 @@ static void tick(lv_timer_t* t) {
     AudioPlayer_GetDownload(&dl);
     if (AudioPlayer_IsPlaying() || (dl.active && !dl.automatic) || Menu_KeepsScreenOn()) busyAt = millis();
     uint32_t sleepMs = (uint32_t)sleepAfter * 1000;
-    if (sleepAfter && idle >= sleepMs && millis() - busyAt >= sleepMs) {
+    // A battery about to brown out sleeps whatever is going on: the position is saved, and the card is not
+    // being written when the power goes. Waking it on a nearly empty battery sleeps again after 30 s.
+    if (Battery_Critical() || (sleepAfter && idle >= sleepMs && millis() - busyAt >= sleepMs)) {
         sleepStarted = true;
         pauseRedraw(true);
         shownLevel = 0;

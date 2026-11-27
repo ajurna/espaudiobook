@@ -259,8 +259,9 @@ every request checks it first, so nothing waits out a timeout.
 
 - Offline, only chapters on the card play, and a book downloaded before the chapter list was kept with it
   needs one online open first.
-- No USB-power detection: the ADC only reads battery voltage. The battery percentage is a straight line from
-  3.0 to 4.2 V, which a LiPo's curve is not.
+- No USB-power detection: the ADC only reads battery voltage. The percentage comes from a generic LiPo
+  discharge curve (3.4 V empty, 4.2 V full), smoothed over ~20 s, and reads high while charging. At 10 % it
+  turns red; under 3.45 V for 30 s the player saves and goes to deep sleep.
 - BookOrbit's API is unofficial; if a route moves, only `sidecar.py` has to change.
 - License: GPL-3.0 for project code (`LICENSE`); the vendored drivers keep their own licenses
   (`THIRD-PARTY-NOTICES.md`). Several carry no license notice at all, so they cannot be relicensed, and the

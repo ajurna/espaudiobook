@@ -14,6 +14,7 @@
 #include "WiFiManager.h"
 #include "Sidecar.h"
 #include "BAT_Driver.h"
+#include "Battery.h"
 #include "Menu.h"
 #include "Screen.h"
 #include <Preferences.h>
@@ -233,8 +234,8 @@ void UIController_UpdateUI() {
         lastWifiStatusUpdate = currentMillis;
     }
 
-    // Update battery status every 10 seconds (battery changes slowly)
-    if (currentMillis - lastBatteryUpdate >= 10000) {
+    // Update battery status every 10 seconds (battery changes slowly); the first reading as soon as there is one
+    if (currentMillis - lastBatteryUpdate >= 10000 || (lastBatteryUpdate == 0 && Battery_Percent() >= 0)) {
         UpdateBatteryStatus();
         lastBatteryUpdate = currentMillis;
     }
@@ -598,23 +599,24 @@ static void UpdateWifiStatus() {
 
 // ============== Battery Status Functions ==============
 
+// The driver task reads the battery (Battery.cpp: smoothed, through a LiPo curve); this only shows it.
 static void UpdateBatteryStatus() {
-    float voltage = BAT_Get_Volts();
+    int percent = Battery_Percent();
+    if (percent < 0) return;   // no reading yet
 
-    // LiPo battery voltage range: 3.0V (empty) to 4.2V (full)
-    // Map voltage to percentage
-    int percent = (int)((voltage - 3.0f) / (4.2f - 3.0f) * 100.0f);
-
-    // Clamp to 0-100 range
-    if (percent > 100) percent = 100;
-    if (percent < 0) percent = 0;
-
-    // Update label with % sign
     snprintf(batteryLabelBuffer, sizeof(batteryLabelBuffer), "%d%%", percent);
     lv_label_set_text(objects.label_battery, batteryLabelBuffer);
-
-    // Update battery bar
     lv_bar_set_value(objects.bar_battery, percent, LV_ANIM_ON);
+
+    // 10 % or less: red, so it is seen before the critical shutdown (Screen.cpp) comes
+    static int8_t wasLow = -1;
+    bool low = Battery_Low();
+    if (low != wasLow) {
+        wasLow = low;
+        lv_color_t c = low ? lv_color_hex(0xff3b30) : lv_color_hex(0xffffff);
+        lv_obj_set_style_text_color(objects.label_battery, c, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(objects.bar_battery, c, LV_PART_INDICATOR);
+    }
 }
 
 // ============== Playback Info Functions ==============

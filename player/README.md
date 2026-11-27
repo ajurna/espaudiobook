@@ -49,6 +49,8 @@ save settings: `CACHE_ROOT`, `CACHE_INDEX`, `CACHE_CARD_PERCENT`, `SAVE_EVERY_SE
   battery.
 - `Screen.*` - backlight: dim, off, wake on touch (the waking touch is swallowed), redraws paused while dark;
   and the sleep timer.
+- `Battery.*` - the battery from its voltage: averaged, smoothed, a LiPo curve, low (red) and critical
+  (sleep) levels, a log line a minute.
 - `Power.*` - deep sleep: shuts down audio, downloads, codec, amp, backlight, panel, card and Wi-Fi, wakes on a
   touch (GPIO4); releases the held pins at boot.
 - `Favourites.*` - favourite authors, series and books, in NVS.
