@@ -12,8 +12,8 @@ lives in this file. The firmware only ever talks to the endpoints below.
   GET  /state?book={id}           -> same as /books/{id}/state, nothing is stored here
   PUT  /state                     <- {"book": "...", "assetId": "...", "positionMs": 1234}
   GET  /track/{bookId}/{assetId}  -> audio/mpeg, optional ?from_ms=N (frame-aligned)
-  GET  /track?book={id}&chapter=N -> the same stream addressed by chapter number, which is what the
-                                      player caches on the card
+  GET  /track?book={id}&chapter=N -> the same file addressed by chapter number, which is what the
+                                      player downloads to its card (it plays only from the card)
   GET  /healthz
 
 Menu routes for the device's library browser. Each answers {"title", "items": [...], "more": bool}; an item
@@ -35,13 +35,12 @@ Run: BOOKORBIT_URL=http://127.0.0.1:3000 python3 sidecar.py
 
 The sidecar holds no credential and stores nothing. Every route needs the caller to bring its own key, so
 an unauthenticated request gets 401 before anything is forwarded - only /healthz answers without one. The
-key rides in the Authorization header, or as ?token= for the audio stream: the ESP32 audio library builds
-its own request line and cannot add a header, and BookOrbit ignores a key in its own query string, so the
-sidecar puts it back into a header before forwarding.
+key rides in the Authorization header (or X-Api-Key), never in the URL, so it cannot land in a proxy's
+access log.
 
 TLS is not handled here - nginx (or your reverse proxy) terminates it in front of the sidecar, which
-serves plain http on the compose network. Put the proxy in front anyway: the token rides in the URL
-for the audio stream, so plain http on the LAN would leak it.
+serves plain http on the compose network. The player speaks https to the proxy and checks its certificate;
+plain http to the sidecar works too, but sends the key in the clear.
 
 Why transcode: the ES8311 codec on the board only accepts 8/16/32/44.1/48 kHz, so 24 kHz output
 is not an option. Every BookOrbit format (M4B/M4A/MP3/OPUS/OGG/FLAC) becomes 48 kHz mono 48 kbps
@@ -847,14 +846,13 @@ async def read_body(request):
 
 
 def raw_token(request: Request) -> str:
-    """The caller brings the credential, we only carry it - the sidecar has none of its own. The audio
-    library builds its own request line and cannot add a header, so the stream request passes it as ?token=."""
+    """The caller brings the credential, we only carry it - the sidecar has none of its own. Headers only:
+    ?token= was for the player's audio stream, which is gone, and a key in a URL ends up in access logs."""
     if h := request.headers.get("authorization"):
         return h
     if h := request.headers.get("x-api-key"):
         return f"Bearer {h}"      # BookOrbit takes a key in either header; api() sends one
-    tok = request.query_params.get("token")
-    return f"Bearer {tok}" if tok else ""
+    return ""
 
 
 def bearer(request: Request) -> str:
@@ -994,15 +992,6 @@ def track_by_chapter(book: str, chapter: int, from_ms: int = 0, b: str = Depends
     # the player knows chapter numbers, not asset ids, so resolve here instead of making it fetch the manifest
     ch = book_detail(book, b)["chapters"][chapter]
     return track(book, ch["assetId"], from_ms, chapter, b)
-
-
-@app.get("/prepare")
-def prepare(book: str, chapter: int, b: str = Depends(bearer)):
-    # A stream-only player has no card to fill, so the transcode has to be finished before it asks for
-    # the track - the audio library only waits 2.5 s for the response header and gives up on a cold
-    # chapter (first byte here is a whole source download, 20 s+).
-    ch = book_detail(book, b)["chapters"][chapter]
-    return {"bytes": os.path.getsize(ensure_track(book, ch["assetId"], chapter, b))}
 
 
 def main():

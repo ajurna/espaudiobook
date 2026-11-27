@@ -412,8 +412,9 @@ def test_http():
     assert not sent, "no token, nothing forwarded"
     c.get("/books/7/state", headers={"authorization": "Bearer tok1"})
     assert sent[-1][1] == "Bearer tok1", "header token is forwarded as given"
-    c.get("/books/7/state?token=tok2")
-    assert sent[-1][1] == "Bearer tok2", "the stream request passes the token as ?token="
+    n = len(sent)
+    assert c.get("/books/7/state?token=tok2").status_code == 401, "a key in the URL is not accepted"
+    assert len(sent) == n, "a key in the URL is not forwarded"
     c.get("/books/7/state", headers={"x-api-key": "bok_test"})
     assert sent[-1][1] == "Bearer bok_test", "an API key is accepted as X-Api-Key too"
     assert c.get("/books/7/state").status_code == 401, "the sidecar has no credential of its own to act with"
@@ -444,9 +445,8 @@ def test_http():
     r = c.get("/track?book=7&chapter=1", headers={"authorization": "Bearer tok1"})
     assert calls[-1] == ("7", "asset-2", 1), "the chapter number resolves through the manifest"
     assert r.headers.get("content-type", "").startswith("audio/mpeg"), "the player gets audio, not json"
-    # /prepare is what a stream-only player calls first: it answers only once the file is on disk
-    assert c.get("/prepare?book=7&chapter=1", headers={"authorization": "Bearer tok1"}).json()["bytes"] == 8012, \
-        "/prepare returns after the transcode, so the stream that follows is instant"
+    assert c.get("/prepare?book=7&chapter=1", headers={"authorization": "Bearer tok1"}).status_code == 404, \
+        "/prepare is gone: the player downloads chapters, it does not stream"
     sidecar.ensure_track = real_ensure
 
     def boom(*a, **k):
@@ -459,12 +459,12 @@ def test_http():
     path = os.path.join(tmp, "t.mp3")
     open(path, "wb").write(bytes(6000) + bytes([0xFF, 0xE1]) + b"x" * 100)
     sidecar.ensure_track = lambda b, a, ch, bearer: path
-    r = c.get("/track/7/aud_test?token=tok2&from_ms=1000")
+    r = c.get("/track/7/aud_test?from_ms=1000", headers={"authorization": "Bearer tok2"})
     sent = os.path.getsize(path) - 6000
     assert r.content[0] == 0xFF and len(r.content) == sent, "resume lands on a frame start"
     assert int(r.headers.get("content-length")) == sent, "content-length must match what is actually sent"
     sidecar.api = real_api
-    print("ok: routes, token, error shape, content-length on a resumed stream")
+    print("ok: routes, header-only key, error shape, content-length on a resumed track")
 
 
 def test_read_status():

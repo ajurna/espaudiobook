@@ -8,7 +8,7 @@ name: espaudiobook
 # (or plain http on a LAN), with the key in a header.
 services:
   sidecar:
-    image: ajurna/espaudiobook-sidecar:0.1.24
+    image: ajurna/espaudiobook-sidecar:0.1.25
     container_name: espaudiobook-sidecar
     restart: unless-stopped
     init: true

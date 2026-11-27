@@ -35,12 +35,13 @@ BOOKORBIT_API=bok_…
 SIDECAR_URL=http://192.168.1.10:8090
 curl -H "Authorization: Bearer $BOOKORBIT_API" https://<bookorbit>/api/v1/auth/me   # what the key may do
 curl -H "Authorization: Bearer $BOOKORBIT_API" "$SIDECAR_URL/books/1429"             # chapters as the device sees them
-curl -H "Authorization: Bearer $BOOKORBIT_API" "$SIDECAR_URL/prepare?book=1429&chapter=0"
+curl -H "Authorization: Bearer $BOOKORBIT_API" -o ch0.mp3 "$SIDECAR_URL/track?book=1429&chapter=0"   # a chapter, as the player downloads it
 curl -X PUT -H "Authorization: Bearer $BOOKORBIT_API" -H "Content-Type: application/json" \
   -d '{"book":"1429","assetId":"aud_…","positionMs":30000}' "$SIDECAR_URL/state"     # writes playback state
 ```
 
-`/prepare` transcodes a chapter and answers its size, or the reason it could not (a 500 with `{"error": …}`).
+`/track` transcodes the chapter first if it is not cached, so the first byte can take a while; a failure is
+a 500 with `{"error": …}`.
 
 ### Deploy
 
@@ -106,7 +107,6 @@ PUT  /books/{id}/finished               marks it read, answers the next book in 
 PUT  /books/{id}/read-status            {"status":"read"|"unread"}; /series/read-status?author=&name= too
 POST /books/{id}/sessions               a listening session for BookOrbit's Reading log (see below)
 GET  /track?book=&chapter=&from_ms=     audio/mpeg, a whole chapter (or from from_ms, frame-aligned)
-GET  /prepare?book=&chapter=            transcode now, answer {"bytes"} (the player no longer uses it)
 GET  /healthz
 ```
 
@@ -120,8 +120,8 @@ read chapter files or write state, and a read-only key answers 403 `API_KEY_READ
 `GET /api/v1/auth/me` says what one can do.
 
 The player sends it as `Authorization: Bearer` on every request, chapter downloads included. The sidecar
-also takes it as `?token=` and moves it back into a header (BookOrbit ignores a key in its own query string);
-the player used that for streaming, which it no longer does. Things to know:
+takes it only in a header (`Authorization` or `X-Api-Key`), never as `?token=`, so a key cannot end up in a
+proxy's access log. Things to know:
 
 - The player talks to `SIDECAR_URL`. With `https://` (a TLS proxy such as nginx in front of the sidecar, with a
   certificate from any public CA) the key is encrypted on the wire and the player checks the certificate and
