@@ -15,3 +15,6 @@ bool Battery_Low();      // 10 % or less: the player shows it in red
 // Under 3.45 V for 30 s: the board is about to brown out. The screen code then saves and goes to deep sleep,
 // so the card is not being written when the power goes. Stays true until a reboot.
 bool Battery_Critical();
+// No battery behind the reading (switched off or unplugged, running from USB): Percent() is -1 then, and
+// nothing is low or critical.
+bool Battery_Absent();

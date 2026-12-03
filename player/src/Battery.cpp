@@ -10,6 +10,9 @@
 #define LOW_PCT 10
 #define CRITICAL_MV 3450        // the 3.3 V regulator stops regulating not far below this
 #define CRITICAL_FOR_MS 30000
+// Below this there is no battery behind the reading: the board cannot run from a cell this flat, so it is on
+// USB with the battery switched off or unplugged (the ADC then reads ~0 V).
+#define ABSENT_MV 2500
 
 // Percent at each voltage for one LiPo cell under a light load (this board draws ~100-200 mA). The voltage
 // sits on a long plateau around 3.7-3.9 V for most of the charge and falls steeply at both ends, which the
@@ -25,6 +28,7 @@ static float smoothMv = 0;
 static volatile int shown = -1;
 static volatile float volts = 0;
 static volatile bool critical = false;
+static volatile bool absent = false;
 static uint32_t lastSample = 0, lastLog = 0, lowSince = 0;
 
 static float percentAt(float mv) {
@@ -51,6 +55,17 @@ void Battery_Update() {
     lastSample = now;
 
     float mv = readMv();
+    if (mv < ABSENT_MV) {
+        if (!absent) Serial.printf("battery: none (%.2f V), running from USB\n", mv / 1000.0f);
+        absent = true;
+        smoothMv = 0;   // a battery switched on later starts a fresh average
+        shown = -1;
+        volts = 0;
+        lowSince = 0;
+        return;
+    }
+    if (absent) Serial.printf("battery: connected (%.2f V)\n", mv / 1000.0f);
+    absent = false;
     smoothMv = smoothMv == 0 ? mv : smoothMv + (mv - smoothMv) * (dt / (TAU_MS + dt));
     volts = smoothMv / 1000.0f;
 
@@ -79,3 +94,4 @@ int Battery_Percent() { return shown; }
 float Battery_Volts() { return volts; }
 bool Battery_Low() { return shown >= 0 && shown <= LOW_PCT; }
 bool Battery_Critical() { return critical; }
+bool Battery_Absent() { return absent; }
